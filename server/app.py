@@ -1,6 +1,7 @@
-"""Main FastAPI application for DriftForge News Intelligence Platform."""
+"""Main FastAPI application for News Graph Intelligence Platform."""
 from __future__ import annotations
 
+import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -11,12 +12,20 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from server.config import settings
-from server.database import GraphStore, get_db, init_db
+from server.database import GraphStore, close_db_connection, get_db, init_db
 from server.models import HealthResponse
 from server.routes.graph import router as graph_router
 from server.routes.ingestion import router as ingestion_router
 from server.routes.query import router as query_router
 from server.scheduler import shutdown_scheduler, start_scheduler
+
+_server_logger = logging.getLogger("server")
+if not _server_logger.handlers and not logging.getLogger().handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S"))
+    _server_logger.addHandler(_handler)
+    _server_logger.setLevel(logging.INFO)
+    _server_logger.propagate = False
 
 
 @asynccontextmanager
@@ -25,8 +34,9 @@ async def lifespan(app: FastAPI):
     init_db()
     start_scheduler()
     yield
-    # Shutdown: cleanly stop background tasks
+    # Shutdown: cleanly stop background tasks and DB pool
     shutdown_scheduler()
+    close_db_connection()
 
 
 app = FastAPI(
@@ -36,11 +46,11 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS configuration
+# CORS configuration (never combine wildcard origin with allow_credentials=True)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
-    allow_credentials=True,
+    allow_credentials="*" not in settings.cors_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -62,12 +72,15 @@ def health_check():
 
     try:
         with get_db() as conn:
-            ent_count = conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0]
-            rel_count = conn.execute("SELECT COUNT(*) FROM relationships").fetchone()[0]
-            art_count = conn.execute("SELECT COUNT(*) FROM articles").fetchone()[0]
-            job_row = conn.execute("SELECT completed_at FROM ingestion_jobs WHERE status = 'completed' ORDER BY started_at DESC LIMIT 1").fetchone()
-            if job_row and job_row[0]:
-                last_ingestion = job_row[0]
+            ent_count = conn.execute("SELECT COUNT(*) AS cnt FROM entities").fetchone()["cnt"]
+            rel_count = conn.execute("SELECT COUNT(*) AS cnt FROM relationships").fetchone()["cnt"]
+            art_count = conn.execute("SELECT COUNT(*) AS cnt FROM articles").fetchone()["cnt"]
+            job_row = conn.execute(
+                "SELECT completed_at FROM ingestion_jobs WHERE status = 'completed' ORDER BY started_at DESC LIMIT 1"
+            ).fetchone()
+            if job_row and job_row["completed_at"]:
+                comp = job_row["completed_at"]
+                last_ingestion = comp.isoformat() if hasattr(comp, "isoformat") else str(comp)
             db_status = "healthy"
     except Exception as e:
         db_status = f"error: {str(e)}"

@@ -23,7 +23,6 @@ if hasattr(sys.stderr, "reconfigure"):
 
 import boto3
 import feedparser
-from anthropic import Anthropic
 
 try:
     from dotenv import load_dotenv
@@ -31,10 +30,10 @@ try:
 except ImportError:
     pass
 
-# Anthropic / MiniMax config
-ANTHROPIC_BASE_URL = os.environ.get("ANTHROPIC_BASE_URL", "https://api.minimax.io/anthropic")
-ANTHROPIC_API_KEY  = os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("MINIMAX_API_KEY")
-LLM_MODEL          = os.environ.get("LLM_MODEL", "MiniMax-M3")
+from server.config import settings
+from server.llm import UnifiedLLMClient
+
+LLM_MODEL = settings.llm_model
 
 S3_BUCKET       = os.environ.get("S3_BUCKET", "news-knowledge-graph")
 S3_KEY          = "graph.json"
@@ -119,13 +118,7 @@ Respond with ONLY a JSON object in this exact format, no other text:
 
 
 def extract_graph(articles: list[dict]) -> dict:
-    client_kwargs = {}
-    if ANTHROPIC_BASE_URL:
-        client_kwargs["base_url"] = ANTHROPIC_BASE_URL
-    if ANTHROPIC_API_KEY:
-        client_kwargs["api_key"] = ANTHROPIC_API_KEY
-
-    client = Anthropic(**client_kwargs)
+    client = UnifiedLLMClient()
 
     articles_text = "\n\n".join(
         f"ARTICLE {i + 1}: {a['title']}\n{a['summary']}"
@@ -134,7 +127,8 @@ def extract_graph(articles: list[dict]) -> dict:
 
     response = client.messages.create(
         model=LLM_MODEL,
-        max_tokens=8192,
+        max_tokens=settings.llm_max_tokens,
+        temperature=settings.extraction_temperature,
         system=SYSTEM_PROMPT,
         messages=[{
             "role": "user",
@@ -145,7 +139,15 @@ def extract_graph(articles: list[dict]) -> dict:
         }],
     )
 
-    text = response.content[0].text.strip()
+    text = ""
+    for block in response.content:
+        if getattr(block, "type", None) == "text" and getattr(block, "text", None):
+            text = block.text.strip()
+            break
+    if not text and response.content:
+        text = (getattr(response.content[0], "text", "") or "").strip()
+    if "<think>" in text and "</think>" in text:
+        text = text.split("</think>", 1)[1].strip()
     # Strip markdown code fences if present
     if text.startswith("```"):
         text = text.split("\n", 1)[1].rsplit("```", 1)[0]
@@ -199,7 +201,7 @@ def main():
     articles = fetch_articles()
     print(f"Fetched {len(articles)} articles\n")
 
-    print("Extracting graph with Claude Sonnet 4.6...")
+    print(f"Extracting graph with {LLM_MODEL}...")
     extraction = extract_graph(articles)
     print(f"  Entities: {len(extraction['entities'])}")
     print(f"  Relationships: {len(extraction['relationships'])}\n")
