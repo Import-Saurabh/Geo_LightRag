@@ -13,9 +13,10 @@ data/*.db
 data/*.db-shm
 data/*.db-wal
 data/*.wal
-# Keep the kuzu store out of version control too
+# Keep the kuzu store and embedded postgres data out of version control too
 data/kuzu_store/
 data/kuzu_store*
+data/pgdata/
 data/test_*
 data/test_kuzu*
 .pytest_cache/

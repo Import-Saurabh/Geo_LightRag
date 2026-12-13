@@ -1,5 +1,5 @@
 # ============================================================================
-# DriftForge — Multi-stage Dockerfile
+# News Graph — Multi-stage Dockerfile
 # ============================================================================
 # Stage 1: Build dependencies
 FROM python:3.11-slim AS builder
@@ -40,9 +40,9 @@ COPY . .
 RUN mkdir -p /app/data
 
 # Create non-root user for security
-RUN groupadd -r driftforge && useradd -r -g driftforge -s /sbin/nologin driftforge \
-    && chown -R driftforge:driftforge /app
-USER driftforge
+RUN groupadd -r newsgraph && useradd -r -g newsgraph -s /sbin/nologin newsgraph \
+    && chown -R newsgraph:newsgraph /app
+USER newsgraph
 
 EXPOSE 8080
 

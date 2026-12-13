@@ -1,17 +1,39 @@
 services:
-  driftforge:
+  postgres:
+    image: postgres:16-alpine
+    container_name: newsgraph-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-newsgraph}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-newsgraph}
+      POSTGRES_DB: ${POSTGRES_DB:-newsgraph}
+    volumes:
+      - newsgraph-pgdata:/var/lib/postgresql/data
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-newsgraph} -d ${POSTGRES_DB:-newsgraph}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  newsgraph:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: driftforge-app
+    container_name: newsgraph-app
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
       - "${PORT:-8080}:8080"
     volumes:
-      - driftforge-data:/app/data
+      - newsgraph-data:/app/data
     env_file:
       - .env
     environment:
-      - DATABASE_PATH=/app/data/driftforge.db
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-newsgraph}:${POSTGRES_PASSWORD:-newsgraph}@postgres:5432/${POSTGRES_DB:-newsgraph}
       - KUZU_DB_PATH=/app/data/kuzu_store
     restart: unless-stopped
     healthcheck:
@@ -22,5 +44,7 @@ services:
       retries: 3
 
 volumes:
-  driftforge-data:
+  newsgraph-pgdata:
+    driver: local
+  newsgraph-data:
     driver: local

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import logging
-import sqlite3
 import threading
 from pathlib import Path
 from typing import Any, Optional
@@ -16,6 +15,7 @@ logger = logging.getLogger(__name__)
 _local = threading.local()
 _kuzu_db_instance: Optional[kuzu.Database] = None
 _init_lock = threading.Lock()
+_write_lock = threading.Lock()
 
 
 class KuzuGraphEngine:
@@ -40,7 +40,6 @@ class KuzuGraphEngine:
         _kuzu_db_instance = kuzu.Database(path_str)
         conn = kuzu.Connection(_kuzu_db_instance)
 
-        # Initialize Node schema
         try:
             conn.execute(
                 "CREATE NODE TABLE Entity(id STRING, canonical_name STRING, entity_type STRING, description STRING, PRIMARY KEY (id))"
@@ -48,7 +47,6 @@ class KuzuGraphEngine:
         except Exception:
             pass
 
-        # Initialize Rel schema
         try:
             conn.execute(
                 "CREATE REL TABLE RelatesTo(FROM Entity TO Entity, relationship_type STRING, description STRING)"
@@ -84,24 +82,44 @@ class KuzuGraphEngine:
         description: str = "",
     ) -> None:
         """Insert or update an entity node in Kùzu."""
-        try:
-            conn = cls.get_connection()
-            cypher = """
-            MERGE (e:Entity {id: $id})
-            ON CREATE SET e.canonical_name = $name, e.entity_type = $type, e.description = $description
-            ON MATCH SET e.canonical_name = $name, e.entity_type = $type, e.description = $description
-            """
-            conn.execute(
-                cypher,
-                {
-                    "id": str(entity_id),
-                    "name": str(canonical_name or entity_id),
-                    "type": str(entity_type or "concept"),
-                    "description": str(description or ""),
-                },
-            )
-        except Exception as e:
-            logger.warning(f"[KuzuGraphEngine] Error upserting entity {entity_id}: {e}")
+        cls.upsert_entities_batch([
+            {
+                "entity_id": entity_id,
+                "canonical_name": canonical_name,
+                "entity_type": entity_type,
+                "description": description,
+            }
+        ])
+
+    @classmethod
+    def upsert_entities_batch(cls, entities: list[dict[str, str]]) -> None:
+        """Batch-upsert entity nodes in Kùzu using UNWIND."""
+        if not entities:
+            return
+        rows = [
+            {
+                "id": str(e["entity_id"]),
+                "name": str(e.get("canonical_name") or e["entity_id"]),
+                "type": str(e.get("entity_type") or "concept"),
+                "description": str(e.get("description") or ""),
+            }
+            for e in entities
+            if e.get("entity_id")
+        ]
+        if not rows:
+            return
+        cypher = """
+        UNWIND $rows AS row
+        MERGE (e:Entity {id: row.id})
+        ON CREATE SET e.canonical_name = row.name, e.entity_type = row.type, e.description = row.description
+        ON MATCH SET e.canonical_name = row.name, e.entity_type = row.type, e.description = row.description
+        """
+        with _write_lock:
+            try:
+                conn = cls.get_connection()
+                conn.execute(cypher, {"rows": rows})
+            except Exception as e:
+                logger.warning(f"[KuzuGraphEngine] Batch entity upsert error: {e}")
 
     @classmethod
     def upsert_relationship(
@@ -114,39 +132,58 @@ class KuzuGraphEngine:
         """Insert or update a relationship edge in Kùzu."""
         if not source_id or not target_id or source_id == target_id:
             return
-        try:
-            conn = cls.get_connection()
-            # Ensure endpoints exist
-            conn.execute(
-                "MERGE (a:Entity {id: $id}) ON CREATE SET a.canonical_name = $id, a.entity_type = 'concept', a.description = ''",
-                {"id": str(source_id)},
-            )
-            conn.execute(
-                "MERGE (b:Entity {id: $id}) ON CREATE SET b.canonical_name = $id, b.entity_type = 'concept', b.description = ''",
-                {"id": str(target_id)},
-            )
-
-            cypher = """
-            MATCH (a:Entity {id: $s}), (b:Entity {id: $t})
-            MERGE (a)-[r:RelatesTo {relationship_type: $rtype}]->(b)
-            ON CREATE SET r.description = $description
-            ON MATCH SET r.description = $description
-            """
-            conn.execute(
-                cypher,
-                {
-                    "s": str(source_id),
-                    "t": str(target_id),
-                    "rtype": str(relationship_type or "RELATED_TO").upper(),
-                    "description": str(description or ""),
-                },
-            )
-        except Exception as e:
-            logger.warning(f"[KuzuGraphEngine] Error upserting relationship {source_id}->{target_id}: {e}")
+        cls.upsert_relationships_batch([
+            {
+                "source_id": source_id,
+                "target_id": target_id,
+                "relationship_type": relationship_type,
+                "description": description,
+            }
+        ])
 
     @classmethod
-    def get_subgraph(cls, entity_ids: list[str], max_hops: int = 1) -> dict[str, list]:
-        """Perform vectorized multi-hop neighborhood traversal in Kùzu."""
+    def upsert_relationships_batch(cls, relationships: list[dict[str, str]]) -> None:
+        """Batch-upsert relationship edges in Kùzu using UNWIND."""
+        valid = [
+            {
+                "s": str(r["source_id"]),
+                "t": str(r["target_id"]),
+                "rtype": str(r.get("relationship_type") or "RELATED_TO").upper(),
+                "description": str(r.get("description") or ""),
+            }
+            for r in relationships
+            if r.get("source_id") and r.get("target_id") and r["source_id"] != r["target_id"]
+        ]
+        if not valid:
+            return
+        endpoint_ids = sorted({r["s"] for r in valid} | {r["t"] for r in valid})
+        with _write_lock:
+            try:
+                conn = cls.get_connection()
+                conn.execute(
+                    """
+                    UNWIND $ids AS eid
+                    MERGE (e:Entity {id: eid})
+                    ON CREATE SET e.canonical_name = eid, e.entity_type = 'concept', e.description = ''
+                    """,
+                    {"ids": endpoint_ids},
+                )
+                conn.execute(
+                    """
+                    UNWIND $rows AS row
+                    MATCH (a:Entity {id: row.s}), (b:Entity {id: row.t})
+                    MERGE (a)-[r:RelatesTo {relationship_type: row.rtype}]->(b)
+                    ON CREATE SET r.description = row.description
+                    ON MATCH SET r.description = row.description
+                    """,
+                    {"rows": valid},
+                )
+            except Exception as e:
+                logger.warning(f"[KuzuGraphEngine] Batch relationship upsert error: {e}")
+
+    @classmethod
+    def get_subgraph(cls, entity_ids: list[str], max_hops: int = 1, max_nodes: int = 80) -> dict[str, list]:
+        """Perform vectorized neighborhood traversal in Kùzu with bounded node expansion."""
         if not entity_ids:
             return {"nodes": [], "links": []}
 
@@ -156,7 +193,6 @@ class KuzuGraphEngine:
         nodes_map: dict[str, dict[str, str]] = {}
         target_entity_ids = [str(eid) for eid in entity_ids if eid]
 
-        # 1. Fetch seed entities
         for eid in target_entity_ids:
             try:
                 res = conn.execute(
@@ -174,31 +210,37 @@ class KuzuGraphEngine:
             except Exception:
                 pass
 
-        # 2. Multi-hop traversal using Cypher variable-length paths
-        for eid in target_entity_ids:
-            try:
-                query = f"""
-                MATCH (a:Entity {{id: $id}})-[r:RelatesTo*1..{safe_hops}]-(b:Entity)
-                RETURN DISTINCT b.id, b.canonical_name, b.entity_type, b.description
-                """
-                res = conn.execute(query, {"id": eid})
-                while res.has_next():
-                    row = res.get_next()
-                    if row[0] not in nodes_map:
-                        nodes_map[row[0]] = {
-                            "id": row[0],
-                            "label": row[1] or row[0],
-                            "type": row[2] or "concept",
-                            "description": row[3] or "",
-                        }
-            except Exception as e:
-                logger.warning(f"[KuzuGraphEngine] Traversal error for {eid}: {e}")
+        # Expand 1-hop neighbors first so direct connections are never crowded out by 2-hop hubs
+        per_seed_limit = max(12, max_nodes // max(1, len(target_entity_ids)))
+        for hop in range(1, safe_hops + 1):
+            if len(nodes_map) >= max_nodes:
+                break
+            for eid in target_entity_ids:
+                if len(nodes_map) >= max_nodes:
+                    break
+                try:
+                    query = f"""
+                    MATCH (a:Entity {{id: $id}})-[r:RelatesTo*{hop}..{hop}]-(b:Entity)
+                    RETURN DISTINCT b.id, b.canonical_name, b.entity_type, b.description
+                    LIMIT $lim
+                    """
+                    res = conn.execute(query, {"id": eid, "lim": per_seed_limit})
+                    while res.has_next() and len(nodes_map) < max_nodes:
+                        row = res.get_next()
+                        if row[0] not in nodes_map:
+                            nodes_map[row[0]] = {
+                                "id": row[0],
+                                "label": row[1] or row[0],
+                                "type": row[2] or "concept",
+                                "description": row[3] or "",
+                            }
+                except Exception as e:
+                    logger.warning(f"[KuzuGraphEngine] Traversal error for {eid}: {e}")
 
         all_node_ids = list(nodes_map.keys())
         if not all_node_ids:
             return {"nodes": [], "links": []}
 
-        # 3. Retrieve all connecting edges among discovered nodes
         links: list[dict[str, str]] = []
         try:
             rel_query = """
@@ -229,48 +271,62 @@ class KuzuGraphEngine:
         }
 
     @classmethod
-    def sync_from_sqlite(cls, conn: sqlite3.Connection) -> None:
-        """Synchronize existing entities and relationships from SQLite into Kùzu."""
+    def sync_from_postgres(cls, conn: Any) -> None:
+        """Synchronize entities and relationships from PostgreSQL into Kùzu incrementally."""
         try:
-            # Check if Kùzu is already populated to avoid expensive redundant queries
             k_conn = cls.get_connection()
+            pg_ent_count = conn.execute("SELECT COUNT(*) AS cnt FROM entities").fetchone()["cnt"]
+            pg_rel_count = conn.execute("SELECT COUNT(*) AS cnt FROM relationships").fetchone()["cnt"]
+
+            existing_ent_count = 0
+            existing_rel_count = 0
             try:
-                check_res = k_conn.execute("MATCH (e:Entity) RETURN COUNT(e)")
-                if check_res.has_next():
-                    existing_count = check_res.get_next()[0]
-                    if existing_count > 0:
-                        logger.info(
-                            f"[KuzuGraphEngine] Kùzu already populated with {existing_count} entities, skipping sync."
-                        )
-                        return
+                res_e = k_conn.execute("MATCH (e:Entity) RETURN COUNT(e)")
+                if res_e.has_next():
+                    existing_ent_count = int(res_e.get_next()[0])
+                res_r = k_conn.execute("MATCH ()-[r:RelatesTo]->() RETURN COUNT(r)")
+                if res_r.has_next():
+                    existing_rel_count = int(res_r.get_next()[0])
             except Exception:
                 pass
 
-            # Sync entities
+            if existing_ent_count >= pg_ent_count and existing_rel_count >= pg_rel_count and pg_ent_count > 0:
+                logger.info(
+                    f"[KuzuGraphEngine] Kùzu in sync ({existing_ent_count} entities, {existing_rel_count} rels)."
+                )
+                return
+
             entity_rows = conn.execute(
                 "SELECT id, canonical_name, entity_type, description FROM entities"
             ).fetchall()
-            for r in entity_rows:
-                cls.upsert_entity(
-                    entity_id=r["id"],
-                    canonical_name=r["canonical_name"],
-                    entity_type=r["entity_type"],
-                    description=r["description"] or "",
-                )
+            cls.upsert_entities_batch(
+                [
+                    {
+                        "entity_id": r["id"],
+                        "canonical_name": r["canonical_name"],
+                        "entity_type": r["entity_type"],
+                        "description": r["description"] or "",
+                    }
+                    for r in entity_rows
+                ]
+            )
 
-            # Sync relationships
             rel_rows = conn.execute(
                 "SELECT source_id, target_id, relationship_type, description FROM relationships"
             ).fetchall()
-            for r in rel_rows:
-                cls.upsert_relationship(
-                    source_id=r["source_id"],
-                    target_id=r["target_id"],
-                    relationship_type=r["relationship_type"],
-                    description=r["description"] or "",
-                )
+            cls.upsert_relationships_batch(
+                [
+                    {
+                        "source_id": r["source_id"],
+                        "target_id": r["target_id"],
+                        "relationship_type": r["relationship_type"],
+                        "description": r["description"] or "",
+                    }
+                    for r in rel_rows
+                ]
+            )
             logger.info(
-                f"[KuzuGraphEngine] Synchronized {len(entity_rows)} entities and {len(rel_rows)} relationships from SQLite."
+                f"[KuzuGraphEngine] Synchronized {len(entity_rows)} entities and {len(rel_rows)} relationships from PostgreSQL."
             )
         except Exception as e:
-            logger.warning(f"[KuzuGraphEngine] Sync from SQLite failed: {e}")
+            logger.warning(f"[KuzuGraphEngine] Sync from PostgreSQL failed: {e}")

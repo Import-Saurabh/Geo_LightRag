@@ -1,4 +1,4 @@
-"""Pydantic models and schemas for DriftForge."""
+"""Pydantic models and schemas for News Graph."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -194,6 +194,7 @@ class GraphResponse(BaseModel):
 class IngestRequest(BaseModel):
     force: bool = False
     max_articles_per_feed: Optional[int] = None
+    background: bool = False
 
 
 class IngestResponse(BaseModel):
