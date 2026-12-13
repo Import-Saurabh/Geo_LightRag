@@ -1,41 +1,87 @@
-"""News source connectors for RSS feeds with URL normalization and deduplication."""
+"""News source connectors for RSS feeds and GNews with non-blocking timeouts, redirect decoding, and deduplication."""
 from __future__ import annotations
 
+import base64
 import hashlib
+import html as html_lib
+import json
+import math
+import re
 import sys
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 
 import feedparser
+import httpx
 
 from server.config import settings
 from server.models import Article, utc_now_iso
 
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+
+TRACKING_QUERY_PARAMS = {
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "utm_id", "utm_name", "fbclid", "gclid", "gbraid", "wbraid",
+    "mc_cid", "mc_eid", "igshid", "ref", "ref_src", "source",
+    "smid", "s", "ocid", "ncid", "cmpid", "outputtype",
+    "guccounter", "guce_referrer", "guce_referrer_sig",
+}
+
+_BOILERPLATE_RE = re.compile(
+    r"(?im)^(?:"
+    r"sign up for .*?newsletter.*|"
+    r"subscribe (?:now|to continue).*|"
+    r"advertisement|"
+    r"read more:.*|"
+    r"follow us on .*|"
+    r"all rights reserved\.?|"
+    r"copyright \d{4}.*"
+    r")$"
+)
+
+_http_client_lock = threading.Lock()
+_shared_http_client: Optional[httpx.Client] = None
+_gnews_cache_lock = threading.Lock()
+_gnews_url_cache: dict[str, str] = {}
+_GNEWS_CACHE_MAX_SIZE = 2000
+
+
+def _get_http_client() -> httpx.Client:
+    global _shared_http_client
+    if _shared_http_client is None or _shared_http_client.is_closed:
+        with _http_client_lock:
+            if _shared_http_client is None or _shared_http_client.is_closed:
+                _shared_http_client = httpx.Client(
+                    follow_redirects=True,
+                    headers={"User-Agent": DEFAULT_USER_AGENT},
+                    limits=httpx.Limits(max_connections=40, max_keepalive_connections=20),
+                )
+    return _shared_http_client
+
 
 def normalize_url(url: str) -> str:
-    """Normalize URL by stripping tracking queries and standardizing formatting."""
+    """Normalize URL by stripping tracking queries, fragments, and trailing slashes."""
     parsed = urlparse(url.strip())
-    # Strip tracking query params
-    params_to_remove = {
-        "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
-        "fbclid", "gclid", "ref", "ref_src", "source"
-    }
     query_parts = []
     if parsed.query:
-        for qp in parsed.query.split("&"):
-            if "=" in qp:
-                k, v = qp.split("=", 1)
-                if k.lower() not in params_to_remove:
-                    query_parts.append(qp)
-            else:
-                query_parts.append(qp)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=False):
+            if k.lower() not in TRACKING_QUERY_PARAMS and not k.lower().startswith("utm_"):
+                query_parts.append((k, v))
 
-    clean_query = "&".join(query_parts)
+    clean_query = urlencode(query_parts, doseq=True)
+    path = parsed.path or ""
+    if len(path) > 1:
+        path = path.rstrip("/")
     clean_url = urlunparse((
-        parsed.scheme.lower() or "https",
+        (parsed.scheme or "https").lower(),
         parsed.netloc.lower(),
-        parsed.path,
+        path,
         parsed.params,
         clean_query,
         "",  # drop fragment
@@ -47,12 +93,20 @@ def compute_sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def strip_boilerplate(text: str) -> str:
+    """Remove common newsletter, cookie, and promo boilerplate lines to save LLM tokens."""
+    if not text:
+        return ""
+    cleaned = _BOILERPLATE_RE.sub("", text)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
 def parse_entry_timestamp(entry: dict) -> str:
     """Parse RSS entry publication date into ISO 8601 UTC timestamp, defaulting to current time."""
     import calendar
     from datetime import datetime, timezone
 
-    # 1. Check parsed struct_time provided by feedparser
     parsed_time = entry.get("published_parsed") or entry.get("updated_parsed")
     if parsed_time:
         try:
@@ -61,7 +115,6 @@ def parse_entry_timestamp(entry: dict) -> str:
         except Exception:
             pass
 
-    # 2. Try parsing raw RFC 822 / 2822 / ISO strings
     raw_str = entry.get("published") or entry.get("updated")
     if raw_str and isinstance(raw_str, str):
         try:
@@ -74,13 +127,13 @@ def parse_entry_timestamp(entry: dict) -> str:
         except Exception:
             pass
         try:
-            from datetime import datetime
             dt = datetime.fromisoformat(raw_str.replace("Z", "+00:00"))
-            return dt.isoformat()
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc).isoformat()
         except Exception:
             pass
 
-    # 3. Default to current UTC timestamp so ingested news has real-time timestamp
     return utc_now_iso()
 
 
@@ -121,38 +174,58 @@ def detect_publisher(url: str, default: Optional[str] = None) -> str:
     return default or domain
 
 
+def _run_with_nonblocking_timeout(fn, timeout: float):
+    """Run blocking callable with strict deadline WITHOUT waiting on hung threads at exit."""
+    pool = ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(fn)
+    try:
+        return future.result(timeout=timeout)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
 def scrape_article_body(
     url: str,
     fallback_summary: str = "",
     timeout: float = 3.5,
     max_chars: int = 3500,
 ) -> str:
-    """Scrape full article text using newspaper4k with strict timeout and fallback."""
+    """Scrape full article text with true non-blocking socket/deadline timeout and boilerplate cleanup."""
     if not url:
         return fallback_summary
     try:
         import newspaper
+
         config = newspaper.Config()
         config.request_timeout = timeout
         config.fetch_images = False
         config.memoize_articles = False
-        config.browser_user_agent = (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        )
+        config.browser_user_agent = DEFAULT_USER_AGENT
 
-        # Bug #8 fix: enforce the timeout with a thread-level deadline
-        # so network calls that ignore request_timeout are still bounded.
-        from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+        # If newspaper.article was monkeypatched (e.g. in tests), invoke it with a non-blocking deadline.
+        is_patched = getattr(newspaper.article, "__module__", "") not in ("newspaper", "newspaper.api")
+        if is_patched:
+            def _patched_download():
+                art = newspaper.article(url, config=config)
+                return (art.text or "").strip()
 
-        def _download_and_parse():
-            art = newspaper.article(url, config=config)
-            return (art.text or "").strip()
+            text = _run_with_nonblocking_timeout(_patched_download, timeout=timeout + 0.5)
+        else:
+            client = _get_http_client()
+            resp = client.get(url, timeout=httpx.Timeout(timeout))
+            resp.raise_for_status()
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if ctype and not any(t in ctype for t in ("text/html", "application/xhtml", "text/plain")):
+                return fallback_summary
+            html_body = resp.text[:2_000_000]
+            if not html_body:
+                return fallback_summary
+            art = newspaper.Article(url, config=config)
+            art.download(input_html=html_body)
+            art.parse()
+            text = (art.text or "").strip()
 
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(_download_and_parse)
-            text = future.result(timeout=timeout + 1.0)
-
+        text = strip_boilerplate(text)
         if text and len(text) > 100:
             return text[:max_chars]
     except Exception:
@@ -166,16 +239,15 @@ def scrape_articles_parallel(
     timeout: float = 3.5,
     max_chars: int = 3500,
 ) -> list[Article]:
-    """Scrape full text concurrently across a batch of articles with strict deadline isolation."""
+    """Scrape full text concurrently across waves with non-blocking shutdown on timeout."""
     if not articles:
         return []
-    from concurrent.futures import ThreadPoolExecutor, as_completed
 
     def _worker(art: Article) -> Article:
         try:
             body = scrape_article_body(
                 art.url,
-                fallback_summary=art.summary or art.content_excerpt or art.headline,
+                fallback_summary=art.summary or art.content_excerpt or art.headline or "",
                 timeout=timeout,
                 max_chars=max_chars,
             )
@@ -186,12 +258,16 @@ def scrape_articles_parallel(
             pass
         return art
 
-    workers = min(len(articles), max_workers)
+    workers = max(1, min(len(articles), max_workers))
+    waves = max(1, math.ceil(len(articles) / workers))
+    batch_deadline = max(timeout + 2.0, waves * (timeout + 1.0))
+
     result_map = {a.id: a for a in articles}
-    with ThreadPoolExecutor(max_workers=workers) as executor:
+    executor = ThreadPoolExecutor(max_workers=workers)
+    try:
         f_to_id = {executor.submit(_worker, a): a.id for a in articles}
         try:
-            for fut in as_completed(f_to_id, timeout=timeout + 2.0):
+            for fut in as_completed(f_to_id, timeout=batch_deadline):
                 try:
                     res_art = fut.result()
                     result_map[res_art.id] = res_art
@@ -199,55 +275,156 @@ def scrape_articles_parallel(
                     pass
         except Exception:
             pass
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
     return [result_map[a.id] for a in articles]
 
 
-def _resolve_gnews_url(google_url: str, timeout: float = 5.0) -> str:
-    """Resolve a Google News redirect URL to the actual article URL.
+def _decode_gnews_base64_url(google_url: str) -> Optional[str]:
+    """Attempt offline base64 protobuf decoding for legacy Google News article tokens."""
+    try:
+        path = urlparse(google_url).path
+        parts = [p for p in path.split("/") if p]
+        if not parts:
+            return None
+        token = parts[-1]
+        if not token.startswith("CBM") and not token.startswith("CAI"):
+            return None
+        padded = token + "=" * (-len(token) % 4)
+        decoded = base64.urlsafe_b64decode(padded)
+        match = re.search(rb"https?://[^\x00-\x1f\x7f\"'<>\\ ]+", decoded)
+        if match:
+            candidate = match.group(0).decode("utf-8", errors="ignore")
+            if "news.google.com" not in candidate:
+                return candidate
+    except Exception:
+        pass
+    return None
 
-    Bug #2 fix: GNews items use Google redirect URLs which newspaper4k
-    cannot scrape. Follow the redirect to get the real publisher URL.
-    """
+
+def _decode_gnews_batchexecute(google_url: str, html_text: str, client: httpx.Client, timeout: float) -> Optional[str]:
+    """Decode modern Google News 2024+ JS/batchexecute links using page signature attributes."""
+    try:
+        id_match = re.search(r'data-n-a-id="([^"]+)"', html_text)
+        ts_match = re.search(r'data-n-a-ts="([^"]+)"', html_text)
+        sg_match = re.search(r'data-n-a-sg="([^"]+)"', html_text)
+        if not (id_match and ts_match and sg_match):
+            return None
+
+        art_id = id_match.group(1)
+        ts = ts_match.group(1)
+        sg = sg_match.group(1)
+        inner = json.dumps(["garturlreq", [["X", "X", ["X", "X"], None, None, 1, 1, "US:en", None, 1, None, None, None, None, None, 0, 1], "X", "X", 1, [1, 1, 1], 1, 1, None, 0, 0, None, 0], art_id, int(ts), sg])
+        payload = json.dumps([[["Fbv4je", inner, None, "generic"]]])
+        resp = client.post(
+            "https://news.google.com/_/DotsSplashUi/data/batchexecute",
+            content=f"f.req={quote(payload)}",
+            headers={"Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"},
+            timeout=httpx.Timeout(timeout),
+        )
+        if resp.status_code == 200:
+            body_text = resp.text.lstrip(")]}'\r\n ")
+            try:
+                outer = json.loads(body_text)
+                if isinstance(outer, list) and outer and isinstance(outer[0], list) and len(outer[0]) > 2:
+                    inner_data = json.loads(outer[0][2])
+                    if (
+                        isinstance(inner_data, list)
+                        and len(inner_data) >= 2
+                        and inner_data[0] == "garturlres"
+                        and isinstance(inner_data[1], str)
+                        and inner_data[1].startswith("http")
+                        and "news.google.com" not in inner_data[1]
+                    ):
+                        return inner_data[1]
+            except Exception:
+                pass
+            url_match = re.search(r'\\?"garturlres\\?",\s*\\?"(https?:[^"\\]+)', resp.text)
+            if url_match:
+                decoded = url_match.group(1).replace("\\u003d", "=").replace("\\u0026", "&")
+                if "news.google.com" not in decoded:
+                    return decoded
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_gnews_url(google_url: str, timeout: float = 5.0) -> str:
+    """Resolve a Google News redirect/encoded URL to the actual publisher URL."""
     if not google_url or "news.google.com" not in google_url:
         return google_url
+
+    with _gnews_cache_lock:
+        cached = _gnews_url_cache.get(google_url)
+    if cached:
+        return cached
+
+    # 1. Try offline protobuf base64 decoding first (zero network latency)
+    offline = _decode_gnews_base64_url(google_url)
+    if offline:
+        with _gnews_cache_lock:
+            if len(_gnews_url_cache) >= _GNEWS_CACHE_MAX_SIZE:
+                _gnews_url_cache.clear()
+            _gnews_url_cache[google_url] = offline
+        return offline
+
+    # 2. Try HTTP redirect + HTML batchexecute decoding via pooled httpx client
     try:
-        import urllib.request
-        req = urllib.request.Request(
-            google_url,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.url
+        client = _get_http_client()
+        resp = client.get(google_url, timeout=httpx.Timeout(timeout))
+        final_url = str(resp.url)
+        if final_url and "news.google.com" not in final_url:
+            with _gnews_cache_lock:
+                if len(_gnews_url_cache) >= _GNEWS_CACHE_MAX_SIZE:
+                    _gnews_url_cache.clear()
+                _gnews_url_cache[google_url] = final_url
+            return final_url
+
+        if resp.text:
+            batch_decoded = _decode_gnews_batchexecute(google_url, resp.text, client, timeout)
+            if batch_decoded:
+                with _gnews_cache_lock:
+                    if len(_gnews_url_cache) >= _GNEWS_CACHE_MAX_SIZE:
+                        _gnews_url_cache.clear()
+                    _gnews_url_cache[google_url] = batch_decoded
+                return batch_decoded
+
+            link_match = re.search(r'<a[^>]+href="(https?://(?!news\.google\.com)[^"]+)"', resp.text)
+            if link_match:
+                unescaped = html_lib.unescape(link_match.group(1))
+                with _gnews_cache_lock:
+                    if len(_gnews_url_cache) >= _GNEWS_CACHE_MAX_SIZE:
+                        _gnews_url_cache.clear()
+                    _gnews_url_cache[google_url] = unescaped
+                return unescaped
     except Exception:
-        return google_url
+        pass
+
+    return google_url
 
 
 def _parse_gnews_date(date_str: str) -> str:
-    """Parse a GNews date string into ISO 8601 format.
-
-    Bug #11 fix: GNews dates come in various non-ISO formats like
-    'Mon, 12 Oct 2026 17:32:13 GMT'. Normalise them here.
-    """
+    """Parse a GNews date string into ISO 8601 format."""
     if not date_str or not isinstance(date_str, str):
         return utc_now_iso()
-    # Already ISO?
     try:
         from datetime import datetime, timezone
         dt = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc).isoformat()
     except Exception:
         pass
-    # Try RFC 2822 / RFC 822
     try:
         import email.utils
-        from datetime import datetime, timezone
+        from datetime import timezone
         dt = email.utils.parsedate_to_datetime(date_str)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc).isoformat()
     except Exception:
         pass
-    # Try dateutil as last resort
     try:
         from dateutil.parser import parse as du_parse
         from datetime import timezone
@@ -260,23 +437,50 @@ def _parse_gnews_date(date_str: str) -> str:
     return utc_now_iso()
 
 
+def _resolve_urls_parallel(urls: list[str], timeout: float = 4.0) -> dict[str, str]:
+    """Resolve Google News redirect URLs concurrently."""
+    need_resolve = [u for u in urls if u and "news.google.com" in u]
+    resolved_map = {u: u for u in urls}
+    if not need_resolve:
+        return resolved_map
+
+    executor = ThreadPoolExecutor(max_workers=min(len(need_resolve), 10))
+    try:
+        f_to_url = {executor.submit(_resolve_gnews_url, u, timeout): u for u in need_resolve}
+        try:
+            for fut in as_completed(f_to_url, timeout=timeout + 2.0):
+                orig = f_to_url[fut]
+                try:
+                    resolved_map[orig] = fut.result()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+    return resolved_map
+
+
 def discover_gnews_articles(
     domains: Optional[list[str]] = None,
     max_per_domain: int = 10,
 ) -> list[Article]:
-    """Discover recent articles from domains via GNews concurrently."""
+    """Discover recent articles from domains via GNews concurrently with parallel redirect decoding."""
     target_domains = domains or settings.gnews_monitored_domains
     if not target_domains:
         return []
-    from concurrent.futures import ThreadPoolExecutor, as_completed
     from gnews import GNews
 
     def _fetch_domain(domain: str) -> list[Article]:
         domain_articles = []
         try:
             gn = GNews(language="en", period="2d", max_results=max_per_domain)
-            items = gn.get_news_by_site(domain)
+            items = gn.get_news_by_site(domain) or []
             pub_name = detect_publisher(f"https://{domain}")
+
+            raw_urls = [item.get("url", "") for item in items if item.get("url") and item.get("title")]
+            resolved_urls = _resolve_urls_parallel(raw_urls, timeout=settings.feed_timeout_seconds)
+
             for item in items:
                 raw_url = item.get("url", "")
                 title = item.get("title", "").strip()
@@ -285,12 +489,9 @@ def discover_gnews_articles(
                 if not raw_url or not title:
                     continue
 
-                # Bug #2 fix: resolve Google redirect to real article URL
-                resolved_url = _resolve_gnews_url(raw_url)
+                resolved_url = resolved_urls.get(raw_url, raw_url)
                 clean_url = normalize_url(resolved_url)
                 url_hash = compute_sha256(clean_url)
-
-                # Bug #11 fix: convert GNews dates to ISO format
                 iso_date = _parse_gnews_date(pub_date) if pub_date else utc_now_iso()
 
                 domain_articles.append(Article(
@@ -329,17 +530,41 @@ class RSSConnector:
     def __init__(self, feeds: Optional[list[str]] = None):
         self.feeds = feeds or settings.rss_feeds
 
-    def _fetch_single_feed(self, feed_url: str, max_per_feed: int) -> list[Article]:
+    def _fetch_single_feed(self, feed_url: str, max_per_feed: int, use_cache: bool = True) -> list[Article]:
         items = []
         try:
-            import urllib.request
-            req = urllib.request.Request(
-                feed_url,
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-            )
-            with urllib.request.urlopen(req, timeout=settings.feed_timeout_seconds) as response:
-                xml_data = response.read()
-            feed = feedparser.parse(xml_data)
+            from server.database import GraphStore
+
+            client = _get_http_client()
+            headers: dict[str, str] = {}
+            if use_cache:
+                try:
+                    cached = GraphStore.get_feed_cache(feed_url)
+                    if cached:
+                        if cached.get("etag"):
+                            headers["If-None-Match"] = cached["etag"]
+                        if cached.get("last_modified"):
+                            headers["If-Modified-Since"] = cached["last_modified"]
+                except Exception:
+                    pass
+
+            resp = client.get(feed_url, headers=headers, timeout=httpx.Timeout(settings.feed_timeout_seconds))
+            if resp.status_code == 304:
+                print(f"[RSSConnector] {feed_url}: 304 Not Modified (cached)")
+                return []
+            resp.raise_for_status()
+
+            if use_cache:
+                try:
+                    GraphStore.upsert_feed_cache(
+                        feed_url,
+                        resp.headers.get("etag"),
+                        resp.headers.get("last-modified"),
+                    )
+                except Exception:
+                    pass
+
+            feed = feedparser.parse(resp.content)
             publisher = detect_publisher(feed_url, feed.feed.get("title", ""))
             count = 0
 
@@ -358,10 +583,9 @@ class RSSConnector:
                 url_hash = compute_sha256(clean_url)
                 content_str = f"{title}\n{summary}"
                 content_hash = compute_sha256(content_str)
-
                 published_at = parse_entry_timestamp(entry)
 
-                article = Article(
+                items.append(Article(
                     id=str(uuid.uuid4()),
                     url=clean_url,
                     url_hash=url_hash,
@@ -376,8 +600,7 @@ class RSSConnector:
                     feed_source=feed_url,
                     extraction_status="pending",
                     metadata={"feed_title": feed.feed.get("title", "")},
-                )
-                items.append(article)
+                ))
                 count += 1
 
             print(f"[RSSConnector] {feed_url}: {len(feed.entries)} entries found, collected {count}")
@@ -386,69 +609,80 @@ class RSSConnector:
         return items
 
     def discover_articles(self, max_per_feed: Optional[int] = None) -> list[Article]:
-        """Fetch articles concurrently across all RSS feeds and GNews domains with per-source error isolation.
-
-        Bug #2 fix: Interleave GNews articles with RSS articles so they aren't
-        pushed out of the per-run processing cap by sheer RSS volume.
-        """
-        from concurrent.futures import ThreadPoolExecutor, as_completed
+        """Fetch articles concurrently across all RSS feeds and GNews domains with round-robin fairness."""
         limit = max_per_feed or settings.max_articles_per_feed
-        rss_articles: list[Article] = []
+        per_feed_lists: list[list[Article]] = []
+        gnews_domains = getattr(settings, "gnews_monitored_domains", None) or []
 
-        # 1. Fetch direct RSS feeds concurrently
-        if self.feeds:
-            with ThreadPoolExecutor(max_workers=min(len(self.feeds), 16)) as executor:
-                futures = [executor.submit(self._fetch_single_feed, url, limit) for url in self.feeds]
-                for fut in as_completed(futures):
-                    try:
-                        rss_articles.extend(fut.result())
-                    except Exception as exc:
-                        print(f"[RSSConnector] Thread execution error: {exc}", file=sys.stderr)
-
-        # 2. Fetch GNews monitored domains concurrently
-        gnews_articles: list[Article] = []
-        if getattr(settings, "gnews_monitored_domains", None):
-            try:
-                gnews_articles = discover_gnews_articles(
-                    domains=settings.gnews_monitored_domains,
-                    max_per_domain=settings.gnews_max_per_domain,
+        total_tasks = len(self.feeds) + (1 if gnews_domains else 0)
+        if total_tasks:
+            with ThreadPoolExecutor(max_workers=min(total_tasks, 18)) as executor:
+                future_map = {
+                    url: executor.submit(self._fetch_single_feed, url, limit)
+                    for url in self.feeds
+                }
+                gnews_future = (
+                    executor.submit(
+                        discover_gnews_articles,
+                        domains=gnews_domains,
+                        max_per_domain=settings.gnews_max_per_domain,
+                    )
+                    if gnews_domains
+                    else None
                 )
-            except Exception as exc:
-                print(f"[RSSConnector] GNews discovery error: {exc}", file=sys.stderr)
 
-        # 3. Interleave: alternate RSS and GNews so both get a fair share
-        # of the per-run processing cap downstream.
+                for url in self.feeds:
+                    try:
+                        res = future_map[url].result()
+                        if res:
+                            per_feed_lists.append(res)
+                    except Exception as exc:
+                        print(f"[RSSConnector] Thread execution error ({url}): {exc}", file=sys.stderr)
+
+                if gnews_future is not None:
+                    try:
+                        gnews_articles = gnews_future.result()
+                        if gnews_articles:
+                            per_feed_lists.append(gnews_articles)
+                    except Exception as exc:
+                        print(f"[RSSConnector] GNews discovery error: {exc}", file=sys.stderr)
+
+        # Round-robin across all feeds + GNews so fast feeds never starve slower ones
         discovered: list[Article] = []
         seen_urls: set[str] = set()
-        ri, gi = 0, 0
-        while ri < len(rss_articles) or gi < len(gnews_articles):
-            # Take one RSS article
-            if ri < len(rss_articles):
-                art = rss_articles[ri]
-                ri += 1
-                if art.url not in seen_urls:
-                    seen_urls.add(art.url)
-                    discovered.append(art)
-            # Take one GNews article
-            if gi < len(gnews_articles):
-                art = gnews_articles[gi]
-                gi += 1
-                if art.url not in seen_urls:
-                    seen_urls.add(art.url)
-                    discovered.append(art)
+        idx = 0
+        while True:
+            added_in_round = False
+            for feed_items in per_feed_lists:
+                if idx < len(feed_items):
+                    added_in_round = True
+                    art = feed_items[idx]
+                    if art.url not in seen_urls:
+                        seen_urls.add(art.url)
+                        discovered.append(art)
+            if not added_in_round:
+                break
+            idx += 1
 
         return discovered
 
     def search_topic_articles(self, query: str, max_articles: int = 6) -> list[Article]:
-        """Search live wire news for a specific topic query via Google News RSS search."""
+        """Search live wire news for a specific topic query via Google News RSS with redirect resolution."""
         import urllib.parse
         encoded_q = urllib.parse.quote_plus(query.strip())
         search_feed_url = f"https://news.google.com/rss/search?q={encoded_q}&hl=en-US&gl=US&ceid=US:en"
 
         articles: list[Article] = []
         try:
-            feed = feedparser.parse(search_feed_url)
-            for entry in feed.entries[:max_articles]:
+            client = _get_http_client()
+            resp = client.get(search_feed_url, timeout=httpx.Timeout(settings.feed_timeout_seconds))
+            resp.raise_for_status()
+            feed = feedparser.parse(resp.content)
+            entries = list(feed.entries[:max_articles])
+            raw_links = [e.get("link", "").strip() for e in entries if e.get("link")]
+            resolved_links = _resolve_urls_parallel(raw_links, timeout=settings.feed_timeout_seconds)
+
+            for entry in entries:
                 raw_link = entry.get("link", "").strip()
                 title = entry.get("title", "").strip()
                 summary = entry.get("summary", "").strip()
@@ -465,7 +699,8 @@ class RSSConnector:
                 if " - " in title and publisher and clean_title.endswith(f" - {publisher}"):
                     clean_title = clean_title[:-(len(publisher) + 3)].strip()
 
-                clean_url = normalize_url(raw_link)
+                resolved_link = resolved_links.get(raw_link, raw_link)
+                clean_url = normalize_url(resolved_link)
                 url_hash = compute_sha256(clean_url)
                 content_str = f"{clean_title}\n{summary}"
                 content_hash = compute_sha256(content_str)

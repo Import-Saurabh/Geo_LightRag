@@ -1,1 +1,1 @@
-"""Ingestion package for DriftForge."""
+"""Ingestion package for News Graph."""
