@@ -113,6 +113,8 @@ GRAPH_SNAPSHOT_INTERVAL_SECONDS=60
 ADMIN_API_KEY=newsgraph-admin-secret
 ```
 
+> **Instant Demo Data (No Ingestion Required):** The repository includes a pre-populated compressed snapshot at `data/demo_seed.json.gz` (`1,868` entities, `2,903` relationships, `510` events, `258` extracted articles, and `1,086` claims). On first startup with an empty database, `init_db()` automatically loads this dataset (and syncs Kùzu) so Graph Chat and the 3D Knowledge Graph work immediately out of the box—even before setting up an LLM API key or running ingestion.
+
 > **Database Note:** Leave `DATABASE_URL` commented out in `.env` for local development—the server automatically boots an isolated embedded PostgreSQL instance (`pgserver`) under `data/pgdata`. To use an external PostgreSQL server instead, set:
 > ```env
 > DATABASE_URL=postgresql://newsgraph:newsgraph@localhost:5432/newsgraph

@@ -1,6 +1,7 @@
 """PostgreSQL persistent database layer with connection pooling, GIN full-text search, batching, and graph traversal."""
 from __future__ import annotations
 
+import gzip
 import json
 import logging
 import re
@@ -415,7 +416,8 @@ def init_db(database_url: Optional[str] = None, seed: bool = True) -> None:
         )
 
     if seed:
-        seed_from_graph_json_if_empty()
+        if not seed_from_demo_if_empty():
+            seed_from_graph_json_if_empty()
 
     if getattr(settings, "use_kuzu", True):
         try:
@@ -426,6 +428,184 @@ def init_db(database_url: Optional[str] = None, seed: bool = True) -> None:
                 KuzuGraphEngine.sync_from_postgres(conn)
         except Exception as e:
             logger.warning(f"Could not init Kuzu: {e}")
+
+
+def seed_from_demo_if_empty() -> bool:
+    """If database has 0 entities, seed full demo dataset (entities, events, articles, claims, rels) from data/demo_seed.json.gz."""
+    seed_file = settings.data_dir / "demo_seed.json.gz"
+    if not seed_file.exists():
+        return False
+
+    with get_db() as conn:
+        count = conn.execute("SELECT COUNT(*) AS cnt FROM entities").fetchone()["cnt"]
+        if count > 0:
+            return True
+
+        try:
+            with gzip.open(seed_file, "rt", encoding="utf-8") as gz:
+                data = json.load(gz)
+
+            entities = data.get("entities") or []
+            events = data.get("events") or []
+            articles = data.get("articles") or []
+            relationships = data.get("relationships") or []
+            claims = data.get("claims") or []
+            eel = data.get("entity_event_links") or []
+
+            with conn.cursor() as cur:
+                if entities:
+                    cur.executemany(
+                        """
+                        INSERT INTO entities (id, entity_type, canonical_name, description, aliases, external_ids, first_observed_at, updated_at, metadata)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (id) DO NOTHING
+                        """,
+                        [
+                            (
+                                e["id"],
+                                e.get("entity_type", "concept"),
+                                e.get("canonical_name") or e["id"],
+                                e.get("description") or "",
+                                Jsonb(_as_json_list(e.get("aliases"))),
+                                Jsonb(_as_json_dict(e.get("external_ids"))),
+                                e.get("first_observed_at") or utc_now_iso(),
+                                e.get("updated_at") or utc_now_iso(),
+                                Jsonb(_as_json_dict(e.get("metadata"))),
+                            )
+                            for e in entities
+                            if e.get("id")
+                        ],
+                    )
+                if events:
+                    cur.executemany(
+                        """
+                        INSERT INTO events (id, event_type, summary, event_time, event_time_precision, location, status, confidence, first_observed_at, updated_at, metadata)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (id) DO NOTHING
+                        """,
+                        [
+                            (
+                                ev["id"],
+                                ev.get("event_type", "incident"),
+                                ev.get("summary") or "",
+                                ev.get("event_time"),
+                                ev.get("event_time_precision") or "day",
+                                ev.get("location"),
+                                ev.get("status") or "reported",
+                                float(ev.get("confidence") or 0.8),
+                                ev.get("first_observed_at") or utc_now_iso(),
+                                ev.get("updated_at") or utc_now_iso(),
+                                Jsonb(_as_json_dict(ev.get("metadata"))),
+                            )
+                            for ev in events
+                            if ev.get("id")
+                        ],
+                    )
+                if articles:
+                    cur.executemany(
+                        """
+                        INSERT INTO articles (id, url, url_hash, publisher, headline, summary, content_excerpt, content_hash, author, language, published_at, ingested_at, feed_source, extraction_status, metadata)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (url) DO NOTHING
+                        """,
+                        [
+                            (
+                                a["id"],
+                                a["url"],
+                                a.get("url_hash") or "",
+                                a.get("publisher"),
+                                a.get("headline"),
+                                a.get("summary"),
+                                a.get("content_excerpt"),
+                                a.get("content_hash"),
+                                a.get("author"),
+                                a.get("language") or "en",
+                                a.get("published_at"),
+                                a.get("ingested_at") or utc_now_iso(),
+                                a.get("feed_source"),
+                                a.get("extraction_status") or "extracted",
+                                Jsonb(_as_json_dict(a.get("metadata"))),
+                            )
+                            for a in articles
+                            if a.get("id") and a.get("url")
+                        ],
+                    )
+                if relationships:
+                    cur.executemany(
+                        """
+                        INSERT INTO relationships (id, source_id, target_id, relationship_type, description, source_article_id, first_observed_at, updated_at, metadata)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (source_id, target_id, relationship_type) DO NOTHING
+                        """,
+                        [
+                            (
+                                r["id"],
+                                r["source_id"],
+                                r["target_id"],
+                                r.get("relationship_type", "RELATED_TO"),
+                                r.get("description") or "",
+                                r.get("source_article_id"),
+                                r.get("first_observed_at") or utc_now_iso(),
+                                r.get("updated_at") or utc_now_iso(),
+                                Jsonb(_as_json_dict(r.get("metadata"))),
+                            )
+                            for r in relationships
+                            if r.get("id") and r.get("source_id") and r.get("target_id")
+                        ],
+                    )
+                if claims:
+                    cur.executemany(
+                        """
+                        INSERT INTO claims (id, claim_text, subject_entity_id, predicate, object_entity_id, source_article_id, attribution, claim_type, confidence, event_id, observed_at, metadata)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (id) DO NOTHING
+                        """,
+                        [
+                            (
+                                c["id"],
+                                c["claim_text"],
+                                c.get("subject_entity_id"),
+                                c.get("predicate"),
+                                c.get("object_entity_id"),
+                                c["source_article_id"],
+                                c.get("attribution"),
+                                c.get("claim_type") or "media_report",
+                                float(c.get("confidence") or 0.8),
+                                c.get("event_id"),
+                                c.get("observed_at") or utc_now_iso(),
+                                Jsonb(_as_json_dict(c.get("metadata"))),
+                            )
+                            for c in claims
+                            if c.get("id") and c.get("source_article_id") and c.get("claim_text")
+                        ],
+                    )
+                if eel:
+                    cur.executemany(
+                        """
+                        INSERT INTO entity_event_links (entity_id, event_id, role, source_article_id)
+                        VALUES (%s, %s, %s, %s)
+                        ON CONFLICT (entity_id, event_id, role) DO NOTHING
+                        """,
+                        [
+                            (
+                                link["entity_id"],
+                                link["event_id"],
+                                link.get("role") or "participant",
+                                link.get("source_article_id"),
+                            )
+                            for link in eel
+                            if link.get("entity_id") and link.get("event_id")
+                        ],
+                    )
+
+            logger.info(
+                f"PostgreSQL seeded from demo_seed.json.gz: {len(entities)} entities, "
+                f"{len(relationships)} relationships, {len(articles)} articles, {len(claims)} claims."
+            )
+            return True
+        except Exception as e:
+            logger.warning(f"Notice: Could not seed from demo_seed.json.gz: {e}")
+            return False
 
 
 def seed_from_graph_json_if_empty() -> None:

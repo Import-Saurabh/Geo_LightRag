@@ -196,3 +196,24 @@ def test_batched_writer_populates_entity_event_links_and_dedups_claims(monkeypat
     GraphWriter.persist_extraction([art], extracted)
     claims = GraphStore.get_claims_and_evidence(["france"])
     assert len(claims) == 1
+
+
+def test_seed_from_demo_if_empty_populates_all_tables():
+    from server.database import seed_from_demo_if_empty
+
+    with get_db() as conn:
+        conn.execute(
+            "TRUNCATE TABLE entity_event_links, claims, relationships, events, entities, articles RESTART IDENTITY CASCADE"
+        )
+
+    assert seed_from_demo_if_empty() is True
+    with get_db() as conn:
+        ent_cnt = conn.execute("SELECT COUNT(*) AS c FROM entities").fetchone()["c"]
+        rel_cnt = conn.execute("SELECT COUNT(*) AS c FROM relationships").fetchone()["c"]
+        art_cnt = conn.execute("SELECT COUNT(*) AS c FROM articles").fetchone()["c"]
+        claim_cnt = conn.execute("SELECT COUNT(*) AS c FROM claims").fetchone()["c"]
+
+    assert ent_cnt > 500
+    assert rel_cnt > 500
+    assert art_cnt > 50
+    assert claim_cnt > 50
