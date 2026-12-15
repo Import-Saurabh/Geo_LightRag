@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://driftforge.cloud/sitemap.xml
+Sitemap: https://newsgraph.cloud/sitemap.xml

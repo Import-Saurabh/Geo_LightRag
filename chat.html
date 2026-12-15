@@ -3,11 +3,12 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Graph Chat — DriftForge</title>
-  <meta name="description" content="Dedicated conversational workspace for DriftForge's evidence-backed news knowledge graph.">
+  <title>Graph Chat — News Graph</title>
+  <meta name="description" content="Dedicated conversational workspace for News Graph's evidence-backed news knowledge graph.">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
-  <!-- Markdown parser -->
+  <!-- Markdown parser & HTML sanitizer -->
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js"></script>
   <style>
     :root {
       --bg: #0f1117;
@@ -460,7 +461,7 @@
         <line x1="8.5" y1="7.5" x2="15.5" y2="16.5"/>
         <line x1="8.5" y1="6" x2="15.5" y2="6"/>
       </svg>
-      <span class="brand-title">DriftForge</span>
+      <span class="brand-title">News Graph</span>
       <span class="brand-tag">Intelligence</span>
     </div>
 
@@ -573,6 +574,7 @@
 
   <script>
     let currentConversationId = null;
+    let isSending = false;
 
     const chatMessages = document.getElementById('chat-messages');
     const chatInput = document.getElementById('chat-input');
@@ -673,53 +675,97 @@
       chatMessages.scrollTop = chatMessages.scrollHeight;
     }
 
+    function escapeHtml(str) {
+      return String(str || '').replace(/[&<>"']/g, m => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      })[m]);
+    }
+
+    function sanitizeUrl(rawUrl) {
+      try {
+        const parsed = new URL(String(rawUrl || ''), window.location.origin);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          return parsed.href;
+        }
+      } catch (e) {}
+      return '#';
+    }
+
     function renderAssistantMessage(markdownText, citations, entityIds, eventIds, researchMeta) {
       const row = document.createElement('div');
       row.className = 'msg-row';
       const bubble = document.createElement('div');
       bubble.className = 'msg-assistant';
 
-      // Parse markdown safely with fallback
+      // Parse markdown and sanitize HTML to prevent XSS
       if (window.marked && typeof marked.parse === 'function') {
-        bubble.innerHTML = marked.parse(markdownText || '');
+        const renderedHtml = marked.parse(markdownText || '');
+        if (window.DOMPurify && typeof DOMPurify.sanitize === 'function') {
+          bubble.innerHTML = DOMPurify.sanitize(renderedHtml);
+        } else {
+          bubble.textContent = markdownText || '';
+        }
       } else {
         bubble.textContent = markdownText || '';
       }
 
-      // Add Citations Section if citations exist
+      // Add Citations Section if citations exist (using safe DOM nodes)
       if (citations && citations.length > 0) {
         const citeSec = document.createElement('div');
         citeSec.className = 'citations-section';
-        citeSec.innerHTML = `<div class="citations-header">Verified Sources & Evidence (${citations.length})</div>`;
+        const header = document.createElement('div');
+        header.className = 'citations-header';
+        header.textContent = `Verified Sources & Evidence (${citations.length})`;
+        citeSec.appendChild(header);
+
         citations.forEach(c => {
           const item = document.createElement('div');
           item.className = 'citation-item';
-          item.innerHTML = `
-            <span class="citation-badge">${c.publisher || 'Source'}</span>
-            <a href="${c.url}" target="_blank" rel="noopener">${c.headline || c.url}</a>
-          `;
+          const badge = document.createElement('span');
+          badge.className = 'citation-badge';
+          badge.textContent = c.publisher || 'Source';
+
+          const link = document.createElement('a');
+          link.href = sanitizeUrl(c.url);
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          link.textContent = c.headline || c.url || 'Source Link';
+
+          item.appendChild(badge);
+          item.appendChild(link);
           citeSec.appendChild(item);
         });
         bubble.appendChild(citeSec);
       }
 
       // Add Explore in Graph Button if entities or events were identified
-      if (entityIds && entityIds.length > 0) {
+      if ((entityIds && entityIds.length > 0) || (researchMeta && Object.keys(researchMeta).length > 0)) {
         const exploreBar = document.createElement('div');
         exploreBar.className = 'explore-bar';
-        const targetUrl = `/?highlight=${encodeURIComponent(entityIds.join(','))}`;
+        const targetUrl = `/?highlight=${encodeURIComponent((entityIds || []).join(','))}`;
+        let modeBadge = 'Knowledge Graph';
+        if (researchMeta && researchMeta.cache_hit) {
+          modeBadge = 'Cached Answer';
+        } else if (researchMeta && researchMeta.research_triggered) {
+          modeBadge = `Live Wire + Graph (+${researchMeta.articles_new || 0} articles)`;
+        }
+
+        const countText = (entityIds && entityIds.length > 0)
+          ? `Referenced <strong>${entityIds.length}</strong> graph entities · <span>${escapeHtml(modeBadge)}</span>`
+          : `<span>${escapeHtml(modeBadge)}</span>`;
 
         exploreBar.innerHTML = `
           <div style="font-size:12px; color:var(--text-dim);">
-            Referenced <strong>${entityIds.length}</strong> graph entities in this answer
+            ${countText}
           </div>
+          ${(entityIds && entityIds.length > 0) ? `
           <a href="${targetUrl}" class="explore-btn" target="_blank">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <circle cx="12" cy="12" r="10"/>
               <line x1="2" y1="12" x2="22" y2="12"/>
             </svg>
             Explore in 3D Graph
-          </a>
+          </a>` : ''}
         `;
         bubble.appendChild(exploreBar);
       }
@@ -730,9 +776,11 @@
     }
 
     async function sendMessage() {
+      if (isSending) return;
       const text = chatInput.value.trim();
       if (!text) return;
 
+      isSending = true;
       renderUserMessage(text);
       chatInput.value = '';
       chatInput.style.height = 'auto';
@@ -745,11 +793,14 @@
       loadingRow.innerHTML = `
         <div class="loading-card">
           <div class="pulse-dot"></div>
-          <span>Synthesizing briefing from knowledge graph & evidence...</span>
+          <span>${forceResearchCheck.checked ? 'Searching live news wire & synthesizing briefing...' : 'Retrieving graph context & synthesizing briefing...'}</span>
         </div>
       `;
       chatMessages.appendChild(loadingRow);
       chatMessages.scrollTop = chatMessages.scrollHeight;
+
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 90000);
 
       try {
         const payload = {
@@ -762,6 +813,7 @@
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
+          signal: controller.signal,
         });
 
         loadingRow.remove();
@@ -784,9 +836,14 @@
         loadConversations();
       } catch (err) {
         loadingRow.remove();
-        renderAssistantMessage(`**Connection Error:** ${err.message}`, [], [], [], {});
+        const msg = err.name === 'AbortError'
+          ? 'Request timed out after 90s. Please retry or uncheck live RSS discovery.'
+          : err.message;
+        renderAssistantMessage(`**Connection Error:** ${msg}`, [], [], [], {});
       } finally {
-        sendBtn.disabled = false;
+        clearTimeout(timeoutId);
+        isSending = false;
+        sendBtn.disabled = !chatInput.value.trim();
         chatInput.focus();
       }
     }

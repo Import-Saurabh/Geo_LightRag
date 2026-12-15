@@ -14,10 +14,10 @@ s3_client   = boto3.client('s3')
 logs_client = boto3.client('logs')
 sns_client  = boto3.client('sns')
 
-LOG_GROUP    = '/driftforge/cloudfront'
+LOG_GROUP    = '/newsgraph/cloudfront'
 KNOWN_IPS_BUCKET = 'news-knowledge-graph-logs'
 KNOWN_IPS_KEY    = 'known-ips.json'
-SNS_TOPIC_ARN    = 'arn:aws:sns:us-east-1:597062269817:driftforge-alerts'
+SNS_TOPIC_ARN    = 'arn:aws:sns:us-east-1:597062269817:newsgraph-alerts'
 
 EDGE_CITIES = {
     # North America
@@ -128,8 +128,8 @@ def save_known_ips(ips: set):
 def alert_new_ip(ip: str, city: str, ua: str):
     sns_client.publish(
         TopicArn=SNS_TOPIC_ARN,
-        Subject=f'New visitor — driftforge.cloud',
-        Message=f'New IP address seen on driftforge.cloud\n\nIP:       {ip}\nLocation: {city}\nDevice:   {ua[:120]}',
+        Subject=f'New visitor — newsgraph.cloud',
+        Message=f'New IP address seen on newsgraph.cloud\n\nIP:       {ip}\nLocation: {city}\nDevice:   {ua[:120]}',
     )
     print(f"Alert sent for new IP: {ip} ({city})")
 
