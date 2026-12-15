@@ -12,12 +12,29 @@ def test_slugify():
 
 
 def test_normalize_url():
-    raw_url = "https://www.theguardian.com/world/2026/oct/11/news-story?utm_source=twitter&utm_medium=social&fbclid=123#comments"
+    raw_url = "https://www.theguardian.com/world/2026/oct/11/news-story/?utm_source=twitter&utm_medium=social&fbclid=123&mc_cid=abc&smid=tw#comments"
     clean = normalize_url(raw_url)
     assert "utm_source" not in clean
     assert "fbclid" not in clean
+    assert "mc_cid" not in clean
+    assert "smid" not in clean
     assert "#comments" not in clean
     assert clean == "https://www.theguardian.com/world/2026/oct/11/news-story"
+
+    # Preserves non-tracking query parameters
+    with_id = normalize_url("https://example.com/article?id=42&utm_campaign=x")
+    assert with_id == "https://example.com/article?id=42"
+
+
+def test_strip_boilerplate():
+    from server.ingestion.sources import strip_boilerplate
+
+    raw = "Headline story details here.\n\nSign up for our daily newsletter\nAdvertisement\nMore substantive reporting."
+    cleaned = strip_boilerplate(raw)
+    assert "Sign up for" not in cleaned
+    assert "Advertisement" not in cleaned
+    assert "Headline story details here." in cleaned
+    assert "More substantive reporting." in cleaned
 
 
 def test_detect_publisher():

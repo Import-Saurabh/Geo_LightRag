@@ -68,6 +68,27 @@ def test_ingest_auth_protection():
     )
     assert wrong_res.status_code == 403
 
+    # Query-string ?api_key= must NOT authenticate (prevents secret leakage in logs)
+    query_res = client.post(
+        f"/api/ingest?api_key={settings.admin_api_key}",
+        json={"force": False},
+    )
+    assert query_res.status_code == 403
+
+
+def test_ingest_rejects_concurrent_run_with_409():
+    from server.database import GraphStore
+
+    with GraphStore.ingestion_lock() as acquired:
+        assert acquired is True
+        res = client.post(
+            "/api/ingest",
+            json={"force": False},
+            headers={"Authorization": f"Bearer {settings.admin_api_key}"},
+        )
+        assert res.status_code == 409
+        assert "already in progress" in res.json()["detail"].lower()
+
 
 def test_static_page_serves():
     # Root 3D graph page
@@ -95,7 +116,14 @@ def test_entities_search_endpoint_not_shadowed():
 
 def test_query_error_returns_500(monkeypatch):
     """Bug #6 regression test: /api/query must return HTTP 500 on synthesis error, not 200 with error as answer."""
+    from server.query.researcher import QueryResearcher
     from server.query.synthesizer import AnswerSynthesizer
+
+    monkeypatch.setattr(
+        QueryResearcher,
+        "should_trigger_research",
+        lambda self, question, matched_entities, force=False: (False, "mocked for unit test"),
+    )
 
     def mock_synthesize(*args, **kwargs):
         raise RuntimeError("Simulated LLM synthesis failure")

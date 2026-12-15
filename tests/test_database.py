@@ -1,37 +1,23 @@
-"""Unit tests for SQLite database layer, models, and graph queries."""
-import os
-import tempfile
+"""Unit tests for PostgreSQL database layer, models, batching, and graph queries."""
 import uuid
-from pathlib import Path
 import pytest
 
-from server.config import settings
-from server.database import GraphStore, init_db
-from server.models import Article, Entity, Event, Relationship, Conversation, Message, utc_now_iso
+from server.database import GraphStore, get_db
+from server.ingestion.writer import GraphWriter
+from server.models import Article, Entity, Event, Message, Relationship, utc_now_iso
 
 
 @pytest.fixture(autouse=True)
-def test_db():
-    """Use a temporary database file for testing."""
-    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
-        db_path = Path(tf.name)
-    
-    orig_path = settings.db_path
-    orig_kuzu = settings.use_kuzu
-    settings.db_path = db_path
-    settings.use_kuzu = False
-    init_db(db_path)
-
-    yield db_path
-
-    from server.database import close_db_connection
-    close_db_connection()
-    settings.db_path = orig_path
-    settings.use_kuzu = orig_kuzu
-    try:
-        os.remove(db_path)
-    except Exception:
-        pass
+def clean_test_tables():
+    """Truncate mutable test data between database tests while keeping isolation."""
+    yield
+    with get_db() as conn:
+        conn.execute(
+            "TRUNCATE TABLE entity_event_links, claims, relationships, events, entities, articles, messages, conversations, ingestion_jobs RESTART IDENTITY CASCADE"
+        )
+        conn.execute(
+            "UPDATE ingestion_control SET is_paused = FALSE, paused_at = NULL, paused_until = NULL, pause_reason = NULL, error_code = NULL, last_error = NULL WHERE id = 'default'"
+        )
 
 
 def test_entity_crud_and_search():
@@ -49,10 +35,14 @@ def test_entity_crud_and_search():
     assert fetched["canonical_name"] == "Kingdom of Saudi Arabia"
     assert "KSA" in fetched["aliases"]
 
-    # FTS search
+    # PostgreSQL GIN FTS search
     results = GraphStore.search_entities("Saudi")
     assert len(results) >= 1
     assert any(r["id"] == "test-saudi-arabia" for r in results)
+
+    # Hyphenated / punctuation search must not crash
+    hyphen_results = GraphStore.search_entities("test-saudi")
+    assert any(r["id"] == "test-saudi-arabia" for r in hyphen_results)
 
 
 def test_event_crud():
@@ -75,9 +65,7 @@ def test_relationship_and_subgraph():
     ent1 = Entity(id="node-a", entity_type="country", canonical_name="Node A")
     ent2 = Entity(id="node-b", entity_type="country", canonical_name="Node B")
     ent3 = Entity(id="node-c", entity_type="country", canonical_name="Node C")
-    GraphStore.upsert_entity(ent1)
-    GraphStore.upsert_entity(ent2)
-    GraphStore.upsert_entity(ent3)
+    GraphStore.upsert_entities_batch([ent1, ent2, ent3])
 
     rel1 = Relationship(
         id="rel-1",
@@ -93,13 +81,12 @@ def test_relationship_and_subgraph():
         relationship_type="TRADE_WITH",
         description="Economic partnership",
     )
-    GraphStore.upsert_relationship(rel1)
-    GraphStore.upsert_relationship(rel2)
+    GraphStore.upsert_relationships_batch([rel1, rel2])
 
     rels = GraphStore.get_relationships_for_entity("node-b")
     assert len(rels) == 2
 
-    # Subgraph multi-hop
+    # Subgraph multi-hop via PostgreSQL WITH RECURSIVE CTE
     subgraph = GraphStore.get_subgraph(["node-a"], max_hops=2)
     sub_node_ids = {n["id"] for n in subgraph["nodes"]}
     assert "node-a" in sub_node_ids
@@ -117,7 +104,7 @@ def test_article_deduplication():
     is_new = GraphStore.upsert_article(art1)
     assert is_new is True
 
-    # Same URL should not be inserted again
+    # Same URL should update status rather than inserting duplicate
     art2 = Article(
         id=str(uuid.uuid4()),
         url="https://www.bbc.com/news/world-12345?utm_source=rss",
@@ -147,3 +134,65 @@ def test_conversations_and_messages():
     assert conv["title"] == "Test Chat"
     assert len(conv["messages"]) == 1
     assert conv["messages"][0]["content"] == "What is happening in the Middle East?"
+
+
+def test_batched_writer_populates_entity_event_links_and_dedups_claims(monkeypatch):
+    monkeypatch.setattr(GraphWriter, "export_graph_snapshot", staticmethod(lambda: None))
+    art = Article(
+        id=str(uuid.uuid4()),
+        url="https://reuters.com/world/batched-test",
+        url_hash="bh1",
+        headline="Summit Test",
+        extraction_status="extracted",
+        published_at=utc_now_iso(),
+        ingested_at=utc_now_iso(),
+    )
+    extracted = {
+        "entities": [
+            {"id": "france", "label": "France", "type": "country", "aliases": ["French Republic"]},
+            {"id": "germany", "label": "Germany", "type": "country", "aliases": []},
+        ],
+        "events": [
+            {
+                "id": "paris-summit-2026",
+                "event_type": "diplomatic_meeting",
+                "summary": "France and Germany hold joint summit",
+                "participants": ["france", "germany"],
+                "article_index": 1,
+            }
+        ],
+        "relationships": [
+            {
+                "source": "france",
+                "target": "germany",
+                "type": "NEGOTIATES_WITH",
+                "description": "Joint summit",
+                "article_index": 1,
+            }
+        ],
+        "claims": [
+            {
+                "claim_text": "Leaders agreed on joint defense.",
+                "subject": "france",
+                "predicate": "agreed with",
+                "object": "germany",
+                "attribution": "Reuters",
+                "article_index": 1,
+            }
+        ],
+    }
+
+    stats = GraphWriter.persist_extraction([art], extracted)
+    assert stats["entities_created"] == 2
+    assert stats["events_created"] == 1
+    assert stats["relationships_created"] == 1
+    assert stats["claims_created"] == 1
+
+    # Entity-event link should allow retrieval by participant even if summary doesn't contain entity ID
+    events = GraphStore.get_events_for_entities(["germany"])
+    assert any(e["id"] == "paris-summit-2026" for e in events)
+
+    # Re-persisting same extraction should not duplicate claims
+    GraphWriter.persist_extraction([art], extracted)
+    claims = GraphStore.get_claims_and_evidence(["france"])
+    assert len(claims) == 1

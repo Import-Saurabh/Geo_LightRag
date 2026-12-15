@@ -1,1 +1,1 @@
-"""Test package for DriftForge."""
+"""Test package for News Graph."""

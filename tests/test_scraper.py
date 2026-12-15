@@ -36,8 +36,14 @@ def test_publisher_detection_all_16_newsrooms():
         assert detected == expected_publisher, f"Failed for {url}: got {detected}, expected {expected_publisher}"
 
 
-def test_scrape_article_body_with_fallback():
-    # Invalid / unreachable URL should return fallback immediately
+def test_scrape_article_body_with_fallback(monkeypatch):
+    # Unreachable/failing download should return fallback immediately without real network call
+    import newspaper
+
+    def mock_fail(*args, **kwargs):
+        raise ConnectionError("Simulated offline network error")
+
+    monkeypatch.setattr(newspaper, "article", mock_fail)
     fallback = "Summary fallback text"
     result = scrape_article_body("https://invalid-non-existent-domain-12345.com/page", fallback_summary=fallback, timeout=0.5)
     assert result == fallback
@@ -46,7 +52,14 @@ def test_scrape_article_body_with_fallback():
     assert scrape_article_body("", fallback_summary=fallback) == fallback
 
 
-def test_scrape_articles_parallel():
+def test_scrape_articles_parallel(monkeypatch):
+    import newspaper
+
+    def mock_fail(*args, **kwargs):
+        raise ConnectionError("Simulated offline network error")
+
+    monkeypatch.setattr(newspaper, "article", mock_fail)
+
     art1 = Article(
         id=str(uuid.uuid4()),
         url="https://invalid-site-1.org/story1",
@@ -142,24 +155,132 @@ def test_gnews_date_parsing_iso():
 
 
 def test_gnews_redirect_resolution(monkeypatch):
-    """Bug #2 & Point 12: test resolving Google redirect URLs to actual publisher URLs."""
+    """Bug #2 & Point 12: test resolving Google redirect, base64 protobuf, and batchexecute URLs."""
+    import base64
+    from server.ingestion import sources
     from server.ingestion.sources import _resolve_gnews_url
 
-    # Non-redirect URL should pass through untouched without network call
+    # 1. Non-redirect URL passes through untouched
     direct_url = "https://www.reuters.com/world/news-item"
     assert _resolve_gnews_url(direct_url) == direct_url
 
-    # Google redirect URL resolved via mock
-    class MockResponse:
-        url = "https://www.bloomberg.com/news/articles/2026-10-16/actual-story"
-        def __enter__(self): return self
-        def __exit__(self, *args): pass
+    # 2. Offline base64 protobuf token decoding
+    target = b"https://www.reuters.com/world/middle-east/story-123"
+    token = base64.urlsafe_b64encode(b"\x08\x13\x22" + bytes([len(target)]) + target).decode().rstrip("=")
+    if not token.startswith("CBM"):
+        # Prepend CBM header bytes that contain valid prefix
+        raw = b"\x08\x13\x22" + target
+        token = "CBM" + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    assert "reuters.com/world/middle-east/story-123" in _resolve_gnews_url(f"https://news.google.com/rss/articles/{token}")
 
-    import urllib.request
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *args, **kwargs: MockResponse())
+    # 3. HTTP redirect + batchexecute HTML decoding via httpx mock
+    class MockClient:
+        def get(self, url, **kwargs):
+            class Resp:
+                pass
+            r = Resp()
+            if "redirect-test" in url:
+                r.url = "https://www.bloomberg.com/news/articles/2026-10-16/actual-story"
+                r.text = ""
+            else:
+                r.url = url
+                r.text = '<c-wiz data-n-a-id="CBMiTest" data-n-a-ts="1760000000" data-n-a-sg="sig123"></c-wiz>'
+            return r
 
-    resolved = _resolve_gnews_url("https://news.google.com/rss/articles/CBMi12345")
-    assert resolved == "https://www.bloomberg.com/news/articles/2026-10-16/actual-story"
+        def post(self, url, **kwargs):
+            class Resp:
+                status_code = 200
+                text = ')]}\'\n[["wrb.fr","Fbv4je","[\\"garturlres\\",\\"https://www.washingtonpost.com/world/decoded-story\\",1]"]]'
+            return Resp()
+
+    monkeypatch.setattr(sources, "_get_http_client", lambda: MockClient())
+
+    resolved_http = _resolve_gnews_url("https://news.google.com/rss/articles/redirect-test")
+    assert resolved_http == "https://www.bloomberg.com/news/articles/2026-10-16/actual-story"
+
+    resolved_batch = _resolve_gnews_url("https://news.google.com/rss/articles/batch-test")
+    assert resolved_batch == "https://www.washingtonpost.com/world/decoded-story"
+
+
+def test_scrape_timeout_does_not_block_on_hung_socket(monkeypatch):
+    """Bug #8 regression: scrape_article_body must return fallback promptly when download hangs."""
+    import time
+    import newspaper
+
+    def hung_article(*args, **kwargs):
+        time.sleep(5.0)
+        class A:
+            text = "too late"
+        return A()
+
+    monkeypatch.setattr(newspaper, "article", hung_article)
+
+    t0 = time.monotonic()
+    res = scrape_article_body("https://slow.example.com/hang", fallback_summary="Fallback fast", timeout=0.2)
+    elapsed = time.monotonic() - t0
+    assert res == "Fallback fast"
+    assert elapsed < 1.5, f"scrape_article_body blocked for {elapsed:.2f}s instead of returning on timeout!"
+
+
+def test_scrape_articles_parallel_multi_wave(monkeypatch):
+    """Bug #3 regression: multi-wave batch must collect all waves rather than abandoning after 5.5s."""
+    import time
+    import newspaper
+
+    def quick_article(url, config=None):
+        time.sleep(0.12)
+        class A:
+            text = f"Full international reporting body for {url} covering diplomatic negotiations and regional stability in detail across multiple capitals."
+        return A()
+
+    monkeypatch.setattr(newspaper, "article", quick_article)
+
+    articles = [
+        Article(
+            id=f"wave-{i}",
+            url=f"https://example.com/wave-{i}",
+            url_hash=f"wh-{i}",
+            headline=f"Wave {i}",
+            summary=f"Summary {i}",
+            published_at=utc_now_iso(),
+            ingested_at=utc_now_iso(),
+        )
+        for i in range(6)
+    ]
+
+    # 6 articles / 2 workers = 3 waves -> every single article must receive scraped body
+    scraped = scrape_articles_parallel(articles, max_workers=2, timeout=0.5)
+    assert len(scraped) == 6
+    for a in scraped:
+        assert "Full international reporting body" in (a.content_excerpt or "")
+
+
+def test_discover_articles_round_robin_fairness(monkeypatch):
+    """Stage 2 fairness: slow/second RSS feeds must not be starved by a high-volume fast feed."""
+    from server.ingestion.sources import RSSConnector
+    from server.config import settings
+
+    connector = RSSConnector(feeds=["https://fast.com/rss", "https://slow.com/rss"])
+    monkeypatch.setattr(settings, "gnews_monitored_domains", [])
+
+    def mock_fetch(url, limit):
+        if "fast.com" in url:
+            return [
+                Article(id=f"f-{i}", url=f"https://fast.com/{i}", url_hash=f"fh-{i}", headline=f"Fast {i}")
+                for i in range(10)
+            ]
+        return [
+            Article(id=f"s-{i}", url=f"https://slow.com/{i}", url_hash=f"sh-{i}", headline=f"Slow {i}")
+            for i in range(2)
+        ]
+
+    monkeypatch.setattr(connector, "_fetch_single_feed", mock_fetch)
+    discovered = connector.discover_articles()
+    urls = [a.url for a in discovered]
+    assert urls[0] == "https://fast.com/0"
+    assert urls[1] == "https://slow.com/0"
+    assert urls[2] == "https://fast.com/1"
+    assert urls[3] == "https://slow.com/1"
 
 
 def test_discover_gnews_articles_mocked(monkeypatch):
