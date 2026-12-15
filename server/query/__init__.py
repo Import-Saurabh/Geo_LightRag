@@ -1,1 +1,1 @@
-"""Query and research engine package for DriftForge."""
+"""Query and research engine package for News Graph."""

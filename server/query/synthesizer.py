@@ -1,24 +1,26 @@
 """LLM-based answer synthesizer grounded in knowledge graph topology and evidence citations."""
 from __future__ import annotations
 
+import html as html_lib
 import json
 import re
-from typing import Any
-
-from anthropic import Anthropic
+from typing import Any, Optional
 
 from server.config import settings
+from server.llm import UnifiedLLMClient
 from server.models import Citation
 
-SYNTHESIS_SYSTEM_PROMPT = """You are the DriftForge Intelligence Analyst, an AI that synthesizes comprehensive, factual briefings grounded strictly in an evidence-backed Knowledge Graph and real news sources.
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+SYNTHESIS_SYSTEM_PROMPT = """You are the News Graph Intelligence Analyst, an AI that synthesizes concise, high-signal, factual briefings grounded strictly in an evidence-backed Knowledge Graph and real news sources.
 
 Instructions:
-1. Provide a well-structured, objective, and analytical briefing responding directly to the user's question.
-2. Structure your briefing logically with markdown headers (e.g., ## Key Developments, ## Actor Analysis, ## Strategic Implications).
-3. Ground your facts strictly in the provided GRAPH TOPOLOGY, EVENTS, and SOURCE ARTICLES.
-4. Distinguish clearly between independently verified events, official government claims, and media reports.
-5. In your text, cite sources inline where appropriate, e.g. [BBC News](url) or (Source: Al Jazeera).
-6. At the very end of your response, output a JSON block wrapped in ```explore_graph ... ``` containing the entity IDs and event IDs directly relevant to your answer, so the user can explore them in the 3D graph view:
+1. Provide a focused, objective, analytical briefing (aim for 250-450 words) responding directly to the user's question.
+2. Structure your briefing clearly with markdown headers (e.g., ## Key Developments, ## Actor Relationships, ## Strategic Implications) and concise bullet points.
+3. Ground every claim strictly in the provided GRAPH TOPOLOGY, EVENTS, CLAIMS, and SUPPORTING SOURCES; never invent facts.
+4. Distinguish clearly between verified events, official claims, and media reports.
+5. Cite sources inline where appropriate, e.g. [BBC News](url) or (Source: Reuters).
+6. At the very end of your response, output a JSON block wrapped in ```explore_graph ... ``` containing the entity IDs and event IDs directly relevant to your answer:
 ```explore_graph
 {
   "entity_ids": ["entity-id-1", "entity-id-2"],
@@ -28,9 +30,43 @@ Instructions:
 """
 
 
-def format_compact_triples(subgraph: dict, entities: list[dict]) -> tuple[str, str]:
-    """Serialize graph topology into concise linearized notation and deduplicate entity attributes."""
+def _is_cache_control_unsupported(exc: Exception) -> bool:
+    status_code = getattr(exc, "status_code", None)
+    msg = str(exc).lower()
+    if status_code == 400:
+        return True
+    return "cache_control" in msg or "ephemeral" in msg or "invalid_request_error" in msg
+
+
+def _extract_response_text(response: Any) -> str:
+    raw_answer = ""
+    for block in response.content:
+        if getattr(block, "type", None) == "text" and getattr(block, "text", None):
+            raw_answer = block.text.strip()
+            break
+    if not raw_answer and response.content:
+        raw_answer = (getattr(response.content[0], "text", "") or "").strip()
+    raw_answer = re.sub(r"<think>.*?</think>", "", raw_answer, flags=re.DOTALL).strip()
+    if "</think>" in raw_answer:
+        raw_answer = raw_answer.split("</think>", 1)[1].strip()
+    return raw_answer
+
+
+def format_compact_triples(
+    subgraph: dict,
+    entities: list[dict],
+    seed_entity_ids: Optional[list[str]] = None,
+) -> tuple[str, str]:
+    """Serialize graph topology into concise linearized notation, prioritizing seed-relevant edges."""
     entity_dict = {}
+    for n in subgraph.get("nodes", []):
+        nid = n.get("id")
+        if nid:
+            entity_dict[nid] = {
+                "name": n.get("label") or n.get("canonical_name") or nid,
+                "type": n.get("type") or n.get("entity_type") or "concept",
+                "desc": (n.get("description") or "").strip(),
+            }
     for e in entities:
         eid = e.get("id")
         if eid:
@@ -39,10 +75,21 @@ def format_compact_triples(subgraph: dict, entities: list[dict]) -> tuple[str, s
             desc = (e.get("description") or "").strip()
             entity_dict[eid] = {"name": name, "type": etype, "desc": desc}
 
-    # Format compact linearized relationships: [Subject] -[:REL_TYPE]-> [Object] | context
+    seeds = set(seed_entity_ids or [e.get("id") for e in entities if e.get("id")])
+    raw_links = list(subgraph.get("links", []))
+    if raw_links and seeds:
+        raw_links.sort(
+            key=lambda l: (
+                (1 if (l["source"]["id"] if isinstance(l.get("source"), dict) else l.get("source")) in seeds else 0)
+                + (1 if (l["target"]["id"] if isinstance(l.get("target"), dict) else l.get("target")) in seeds else 0),
+                1 if (l.get("description") or "").strip() else 0,
+            ),
+            reverse=True,
+        )
+
     rel_lines = []
     seen_edges = set()
-    for l in subgraph.get("links", [])[:35]:
+    for l in raw_links[:25]:
         s = l["source"]["id"] if isinstance(l.get("source"), dict) else l.get("source", "")
         t = l["target"]["id"] if isinstance(l.get("target"), dict) else l.get("target", "")
         rtype = l.get("type", "RELATED_TO").upper()
@@ -60,10 +107,9 @@ def format_compact_triples(subgraph: dict, entities: list[dict]) -> tuple[str, s
         else:
             rel_lines.append(f"[{s_name}] -[:{rtype}]-> [{t_name}]")
 
-    # Format deduplicated entity attributes
     ent_lines = []
     seen_eids = set()
-    for e in entities[:20]:
+    for e in entities[:15]:
         eid = e.get("id")
         if not eid or eid in seen_eids:
             continue
@@ -108,7 +154,8 @@ def format_deduplicated_sources(articles: list[dict], claims: list[dict]) -> tup
         if aid in claimed_article_ids:
             art_lines.append(f"- [{pub}] \"{hl}\" ({date}) <{url}> [Captured in claims]")
         else:
-            summary = (a.get("summary") or "").strip()
+            raw_sum = (a.get("summary") or "").strip()
+            summary = re.sub(r"\s+", " ", html_lib.unescape(_HTML_TAG_RE.sub(" ", raw_sum))).strip()
             if summary:
                 art_lines.append(f"- [{pub}] \"{hl}\" ({date}) <{url}>\n  Key excerpt: {summary[:160]}")
             else:
@@ -123,15 +170,8 @@ class AnswerSynthesizer:
     """Generates source-backed intelligence briefings using LLM."""
 
     def __init__(self):
-        client_kwargs = {}
-        if settings.anthropic_base_url:
-            client_kwargs["base_url"] = settings.anthropic_base_url
-        if settings.anthropic_api_key:
-            client_kwargs["api_key"] = settings.anthropic_api_key
-        client_kwargs["timeout"] = settings.llm_timeout
-
-        self.client = Anthropic(**client_kwargs)
-        self.model = settings.llm_model
+        self.client = UnifiedLLMClient()
+        self.model = settings.synthesis_model or settings.llm_model
 
     def synthesize(
         self,
@@ -142,10 +182,10 @@ class AnswerSynthesizer:
         claims: list[dict],
         articles: list[dict],
         conversation_history: list[dict] = None,
+        seed_entity_ids: Optional[list[str]] = None,
     ) -> tuple[str, list[Citation], list[str], list[str]]:
-        """Synthesize a graph-grounded response with compact serialization and KV caching."""
-        # 1. Format compact graph context & deduplicate sources
-        ent_text, rel_text = format_compact_triples(subgraph, entities)
+        """Synthesize a graph-grounded response with compact serialization and 400-only cache fallback."""
+        ent_text, rel_text = format_compact_triples(subgraph, entities, seed_entity_ids=seed_entity_ids)
         claims_text, arts_text = format_deduplicated_sources(articles, claims)
 
         event_lines = [
@@ -172,10 +212,13 @@ class AnswerSynthesizer:
 
         messages = []
         if conversation_history:
-            for prev in conversation_history[-4:]:  # last 2 turns
+            for prev in conversation_history[-4:]:
+                content = prev.get("content") or ""
+                if prev.get("role") == "assistant" and len(content) > 500:
+                    content = content[:500] + "..."
                 messages.append({
                     "role": prev["role"],
-                    "content": prev["content"],
+                    "content": content,
                 })
 
         user_content = (
@@ -185,11 +228,16 @@ class AnswerSynthesizer:
         )
         messages.append({"role": "user", "content": user_content})
 
-        # 2. KV Prompt Caching: use cache_control ephemeral block with string fallback
+        max_tokens = getattr(settings, "llm_synthesis_max_tokens", 4096)
+        temperature = getattr(settings, "llm_temperature", 1.0)
+        reasoning_effort = getattr(settings, "synthesis_reasoning_effort", None)
         try:
             response = self.client.messages.create(
                 model=self.model,
-                max_tokens=1536,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                priority=0,
                 system=[
                     {
                         "type": "text",
@@ -199,34 +247,24 @@ class AnswerSynthesizer:
                 ],
                 messages=messages,
             )
-            # Bug #13 fix: handle thinking blocks in synthesis too
-            raw_answer = ""
-            for block in response.content:
-                if getattr(block, "type", None) == "text" and getattr(block, "text", None):
-                    raw_answer = block.text.strip()
-                    break
-            if not raw_answer:
-                raw_answer = (getattr(response.content[0], "text", "") or "").strip()
-        except Exception:
+            raw_answer = _extract_response_text(response)
+        except Exception as exc:
+            if not _is_cache_control_unsupported(exc):
+                raise RuntimeError(f"Briefing synthesis failed: {exc}") from exc
             try:
                 response = self.client.messages.create(
                     model=self.model,
-                    max_tokens=1536,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    reasoning_effort=reasoning_effort,
+                    priority=0,
                     system=SYNTHESIS_SYSTEM_PROMPT,
                     messages=messages,
                 )
-                raw_answer = ""
-                for block in response.content:
-                    if getattr(block, "type", None) == "text" and getattr(block, "text", None):
-                        raw_answer = block.text.strip()
-                        break
-                if not raw_answer:
-                    raw_answer = (getattr(response.content[0], "text", "") or "").strip()
-            except Exception as e:
-                # Bug #6 fix: re-raise so the route handler returns HTTP 500
-                raise RuntimeError(f"Briefing synthesis failed: {e}") from e
+                raw_answer = _extract_response_text(response)
+            except Exception as e2:
+                raise RuntimeError(f"Briefing synthesis failed: {e2}") from e2
 
-        # Extract explore_graph block
         entity_ids = [e["id"] for e in entities]
         event_ids = [ev["id"] for ev in events]
 
@@ -242,12 +280,10 @@ class AnswerSynthesizer:
                     event_ids = extracted_evs
             except Exception:
                 pass
-            # Clean explore_graph from user-visible answer
             clean_answer = re.sub(r"```explore_graph\s*({.*?})\s*```", "", raw_answer, flags=re.DOTALL).strip()
         else:
             clean_answer = raw_answer
 
-        # Construct citations list
         citations = []
         seen_urls = set()
         for art in articles:
