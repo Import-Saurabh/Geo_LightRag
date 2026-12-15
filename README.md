@@ -1,10 +1,10 @@
-# DriftForge — Persistent News Knowledge Graph & Graph Chat
+# News Graph — Persistent News Knowledge Graph & Graph Chat
 
-DriftForge is an automated, real-time news intelligence platform. It continuously reads breaking news across **16+ major global newsrooms**, extracts full article bodies, discovers entities and their real-world relationships using AI, and turns them into a live **interactive 3D Knowledge Graph** and conversational **Graph Chat** (Graph RAG).
+News Graph is an automated, real-time news intelligence platform. It continuously reads breaking news across **16+ major global newsrooms**, extracts full article bodies, discovers entities and their real-world relationships using AI, and turns them into a live **interactive 3D Knowledge Graph** and conversational **Graph Chat** (Graph RAG).
 
 ---
 
-## 💡 What is DriftForge in Simple Terms?
+## 💡 What is News Graph in Simple Terms?
 
 Imagine having an AI research assistant that never sleeps:
 1. **Reads World News Every 5 Minutes**: It constantly scans 16 top global news organizations (BBC, New York Times, Reuters, Bloomberg, etc.) for breaking stories.
@@ -25,7 +25,7 @@ Watch the complete demonstration showcasing the interactive 3D Knowledge Graph, 
 
 ## 🌐 Monitored Media Houses & Outlets
 
-DriftForge monitors **16+ premier global newsrooms** across diverse geopolitical perspectives:
+News Graph monitors **16+ premier global newsrooms** across diverse geopolitical perspectives:
 
 | Region / Focus | Outlet | Ingestion Method | Coverage |
 |---|---|---|---|
@@ -179,7 +179,7 @@ cp .env.example .env
 docker compose up --build -d
 
 # View logs
-docker compose logs -f driftforge
+docker compose logs -f newsgraph
 
 # Check health
 curl http://localhost:8080/api/health
@@ -197,7 +197,7 @@ docker compose down -v
 docker compose up -d
 ```
 
-Data is persisted in a Docker volume (`driftforge-data`) at `/app/data` inside the container.
+Data is persisted in a Docker volume (`newsgraph-data`) at `/app/data` inside the container.
 
 ---
 

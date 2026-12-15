@@ -1,4 +1,4 @@
-# DriftForge — High-Level Design (HLD) Document
+# News Graph — High-Level Design (HLD) Document
 **System Architecture & Technical Specification**
 *Version: 2.0.0 | Date: October 2026 | Document Status: Approved*
 
@@ -7,7 +7,7 @@
 ## 1. Executive Summary & Objectives
 
 ### 1.1 Overview
-**DriftForge** is a production-grade, persistent, continuously updated, evidence-backed news intelligence platform. The platform ingests news from global syndicated news wires (BBC, NPR, The Guardian, Al Jazeera, Deutsche Welle, France 24), extracts entities, events, relationships, and claims using Large Language Models (LLMs), stores the resulting property graph in an ACID-compliant SQLite store with FTS5 search, and delivers intelligence to users through two synchronized frontends:
+**News Graph** is a production-grade, persistent, continuously updated, evidence-backed news intelligence platform. The platform ingests news from global syndicated news wires (BBC, NPR, The Guardian, Al Jazeera, Deutsche Welle, France 24), extracts entities, events, relationships, and claims using Large Language Models (LLMs), stores the resulting property graph in an ACID-compliant SQLite store with FTS5 search, and delivers intelligence to users through two synchronized frontends:
 1. **Interactive 3D Knowledge Graph (`index.html`)**: A Three.js / WebGL force-directed graph visualization rendering community structures, high-degree entities, and multi-hop relationships.
 2. **Graph Chat Workspace (`chat.html`)**: A conversational intelligence interface providing evidence-grounded synthesis with live citations, on-demand breaking news wire research, and deep links into the 3D graph visualizer.
 
@@ -22,7 +22,7 @@
 
 ## 2. High-Level System Architecture
 
-The following diagram illustrates the high-level architecture of DriftForge, spanning client interfaces, the FastAPI application gateway, core analytical engines, the persistent knowledge store, and external providers.
+The following diagram illustrates the high-level architecture of News Graph, spanning client interfaces, the FastAPI application gateway, core analytical engines, the persistent knowledge store, and external providers.
 
 ```mermaid
 flowchart TB
@@ -56,7 +56,7 @@ flowchart TB
     end
 
     subgraph Storage_Tier["Persistent Storage Tier"]
-        DB[(SQLite WAL Store\ndata/driftforge.db)]
+        DB[(SQLite WAL Store\ndata/newsgraph.db)]
         FTS[("SQLite FTS5 Indexes\n(entities_fts, events_fts)")]
         Snapshot[("Static Graph Snapshot\ngraph.json")]
     end
@@ -124,7 +124,7 @@ flowchart TB
   - Features real-time community detection (label propagation) and link sentiment styling.
   - Supports deep linking: URL parameters such as `?highlight=entity-a,entity-b` trigger programmatic camera targeting, background node dimming, and focused subgraph inspection.
 - **Graph Chat Workspace (`chat.html`)**:
-  - Purpose-built intelligence analyst chat interface matching the DriftForge dark aesthetic.
+  - Purpose-built intelligence analyst chat interface matching the News Graph dark aesthetic.
   - Maintains conversation threads persistently via `/api/conversations`.
   - Parses streaming/REST markdown using **Marked.js**.
   - Renders explicit **Verified Source Badges** with direct links to publisher articles.
@@ -179,7 +179,7 @@ flowchart TB
 ---
 
 ### 3.6 Storage & Persistence Subsystem (SQLite + FTS5)
-- **SQLite Engine (`data/driftforge.db`)**:
+- **SQLite Engine (`data/newsgraph.db`)**:
   - Configured with `PRAGMA journal_mode = WAL;` (Write-Ahead Logging) for concurrent reads while writes take place.
   - Enforces relational foreign keys (`PRAGMA foreign_keys = ON;`) with cascading deletions on article and conversation removal.
   - Uses `PRAGMA synchronous = NORMAL;` for high-throughput disk flushes without sacrificing durability.
@@ -355,7 +355,7 @@ erDiagram
 
 ## 7. Deployment & Infrastructure Architecture
 
-DriftForge supports two deployment configurations:
+News Graph supports two deployment configurations:
 
 ### 7.1 Containerized Server Deployment (Primary)
 The application runs as a self-contained Docker container orchestrated via `docker-compose.yml`:
@@ -365,5 +365,5 @@ The application runs as a self-contained Docker container orchestrated via `dock
 
 ### 7.2 AWS CloudFront & Static Edge Pipeline (Supplemental)
 In the cloud distribution architecture:
-- Static assets (`index.html`, `chat.html`, `graph.json`, icons) can be served from AWS S3 via CloudFront (`https://driftforge.cloud`).
+- Static assets (`index.html`, `chat.html`, `graph.json`, icons) can be served from AWS S3 via CloudFront (`https://newsgraph.cloud`).
 - CloudFront access logs are written to an S3 logging bucket and parsed by `cf_log_shipper.py` to ship traffic metrics into CloudWatch and trigger SNS alerts for novel geographic visitors.

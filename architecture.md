@@ -22,7 +22,7 @@ flowchart TD
     end
 
     subgraph Delivery
-        CF[CloudFront - driftforge.cloud]
+        CF[CloudFront - newsgraph.cloud]
     end
 
     subgraph LogPipeline
@@ -36,7 +36,7 @@ flowchart TD
 
     subgraph Alerts
         SNS1[SNS: graph-pipeline-alerts]
-        SNS2[SNS: driftforge-alerts]
+        SNS2[SNS: newsgraph-alerts]
     end
 
     Browser((Browser))

@@ -1,6 +1,6 @@
-# DriftForge — Project Run & Execution Guide
+# News Graph — Project Run & Execution Guide
 
-This guide details all prerequisites, commands, and steps to configure, run, and test the DriftForge News Intelligence Platform both natively and via Docker.
+This guide details all prerequisites, commands, and steps to configure, run, and test the News Graph Intelligence Platform both natively and via Docker.
 
 ---
 
@@ -80,11 +80,11 @@ LLM_TIMEOUT=60
 # Server Settings
 HOST=0.0.0.0
 PORT=8080
-DATABASE_PATH=data/driftforge.db
+DATABASE_PATH=data/newsgraph.db
 TIMEZONE=UTC
 
 # Security
-ADMIN_API_KEY=driftforge-admin-secret
+ADMIN_API_KEY=newsgraph-admin-secret
 
 # Scheduling & Ingestion Limits
 SCHEDULER_ENABLED=true
@@ -98,7 +98,7 @@ GNEWS_MAX_PER_DOMAIN=10
 
 ## 🐳 Docker Setup (Smooth Execution on Any Machine)
 
-DriftForge includes a production multi-stage `Dockerfile` and `docker-compose.yml` with persistent storage and healthchecks.
+News Graph includes a production multi-stage `Dockerfile` and `docker-compose.yml` with persistent storage and healthchecks.
 
 ### 1. Build and Run Container
 
@@ -111,10 +111,10 @@ docker compose up --build -d
 
 ```bash
 # Follow logs
-docker compose logs -f driftforge
+docker compose logs -f newsgraph
 
 # Inspect container health
-docker ps --filter "name=driftforge-app"
+docker ps --filter "name=newsgraph-app"
 ```
 
 ### 3. Stop or Restart Container
@@ -190,13 +190,13 @@ All 34 tests execute locally without live network calls:
 
 - **PowerShell**:
   ```powershell
-  Invoke-RestMethod -Uri "http://127.0.0.1:8080/api/ingest" -Method Post -Headers @{"X-API-Key"="driftforge-admin-secret"} -Body '{"force": false}' -ContentType "application/json"
+  Invoke-RestMethod -Uri "http://127.0.0.1:8080/api/ingest" -Method Post -Headers @{"X-API-Key"="newsgraph-admin-secret"} -Body '{"force": false}' -ContentType "application/json"
   ```
 
 - **cURL / Bash**:
   ```bash
   curl -X POST http://127.0.0.1:8080/api/ingest \
-       -H "X-API-Key: driftforge-admin-secret" \
+       -H "X-API-Key: newsgraph-admin-secret" \
        -H "Content-Type: application/json" \
        -d '{"force": false}'
   ```

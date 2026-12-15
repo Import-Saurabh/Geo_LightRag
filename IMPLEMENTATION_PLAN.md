@@ -1,4 +1,4 @@
-# IMPLEMENTATION PLAN — DriftForge News Intelligence Platform
+# IMPLEMENTATION PLAN — News Graph Intelligence Platform
 
 > **Status**: Complete — All 11 phases implemented and verified. Production server active.
 > **Created**: 2026-10-11
@@ -10,7 +10,7 @@
 
 ### 1.1 Current Architecture
 
-DriftForge is a **serverless static website** with a separate batch pipeline. There is **no backend API server**.
+News Graph is a **serverless static website** with a separate batch pipeline. There is **no backend API server**.
 
 ```
 Architecture:
@@ -568,7 +568,7 @@ CREATE VIRTUAL TABLE events_fts USING fts5(
 **Dependencies**: Phase 7
 
 **Steps**:
-1. Create chat.html with ChatGPT-style interface matching DriftForge design
+1. Create chat.html with ChatGPT-style interface matching News Graph design
 2. Implement conversation list, message display, input area
 3. Implement real API integration (POST /api/query)
 4. Implement citations display and evidence inspection

@@ -1,4 +1,4 @@
-# DriftForge — Low-Level Design (LLD) Document
+# News Graph — Low-Level Design (LLD) Document
 **Detailed Component, Function, Class & Data Flow Specifications**
 *Version: 2.0.0 | Date: October 2026 | Document Status: Approved*
 
@@ -6,7 +6,7 @@
 
 ## 1. Introduction & Scope
 
-This document provides the Low-Level Design (LLD) for the **DriftForge News Intelligence Platform**. It is the implementation-level counterpart to the High-Level Design (HLD). It details:
+This document provides the Low-Level Design (LLD) for the **News Graph Intelligence Platform**. It is the implementation-level counterpart to the High-Level Design (HLD). It details:
 - **System-Wide & Intra-Component Data Flow Diagrams** covering the complete lifecycle of news ingestion, entity resolution, graph retrieval, query-triggered research, and response synthesis.
 - **Exhaustive Module Catalog** detailing every module in the project codebase.
 - **Detailed Function & Method Specifications** including exact parameter signatures, return types, step-by-step algorithmic logic, error handling, database operations, and external API calls.
@@ -228,7 +228,7 @@ sequenceDiagram
     participant API as FastAPI Backend (/api/graph)
     participant Chat as chat.html
 
-    User->>Page: Navigate to https://driftforge.cloud/?highlight=saudi-arabia,houthi-movement
+    User->>Page: Navigate to https://newsgraph.cloud/?highlight=saudi-arabia,houthi-movement
     Page->>API: GET /api/graph?limit=500
     API-->>Page: Return GraphResponse { nodes, links, generated_at, entity_count }
     
@@ -269,7 +269,7 @@ Inherits from `pydantic.BaseModel`.
 
 ```python
 class Settings(BaseModel):
-    app_name: str = "DriftForge News Intelligence Platform"
+    app_name: str = "News Graph Intelligence Platform"
     version: str = "2.0.0"
     host: str = Field(default_factory=lambda: os.environ.get("HOST", "0.0.0.0"))
     port: int = Field(default_factory=lambda: int(os.environ.get("PORT", "8080")))
@@ -279,7 +279,7 @@ class Settings(BaseModel):
     anthropic_api_key: str = Field(default_factory=lambda: os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("MINIMAX_API_KEY", ""))
     llm_model: str = Field(default_factory=lambda: os.environ.get("LLM_MODEL", "MiniMax-M3"))
     llm_timeout: int = Field(default_factory=lambda: int(os.environ.get("LLM_TIMEOUT", "60")))
-    admin_api_key: str = Field(default_factory=lambda: os.environ.get("ADMIN_API_KEY", "driftforge-admin-secret"))
+    admin_api_key: str = Field(default_factory=lambda: os.environ.get("ADMIN_API_KEY", "newsgraph-admin-secret"))
     cors_origins: list[str] = ["*"]
     rss_feeds: list[str] = [
         "http://feeds.bbci.co.uk/news/world/rss.xml",
@@ -715,7 +715,7 @@ Static methods encapsulating all database interactions:
 
 #### 3.12.1 Constants
 - **`SYNTHESIS_SYSTEM_PROMPT`**:
-  - Defines the persona of the DriftForge Intelligence Analyst.
+  - Defines the persona of the News Graph Intelligence Analyst.
   - Requires objective markdown structure (Key Developments, Actor Analysis, Strategic Implications).
   - Mandates inline citations and an `explore_graph` JSON trailer block at the end.
 
@@ -876,8 +876,8 @@ Static methods encapsulating all database interactions:
   - `lambda_handler(event, context)`: Decompresses log buffer (`gzip.decompress`), parses CloudFront TSV log lines into structured dictionaries.
   - `edge_to_city(edge_code)`: Maps 3-letter IATA edge location codes (`IAD`, `LHR`, `NRT`) to geographic metropolitan areas.
   - `is_bot(user_agent)`: Classifies crawler traffic vs. legitimate human visitors.
-  - `alert_new_ip(...)`: Compares visitor IP against `known-ips.json` in S3; publishes novel visitor alerts to AWS SNS topic `driftforge-alerts`.
-  - `ensure_log_group()`: Ships structured events to CloudWatch Logs group `/driftforge/cloudfront`.
+  - `alert_new_ip(...)`: Compares visitor IP against `known-ips.json` in S3; publishes novel visitor alerts to AWS SNS topic `newsgraph-alerts`.
+  - `ensure_log_group()`: Ships structured events to CloudWatch Logs group `/newsgraph/cloudfront`.
 
 ---
 
