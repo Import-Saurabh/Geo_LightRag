@@ -1,5 +1,6 @@
 import { ComponentProps, ReactNode, useEffect, useMemo, useRef, memo, useState } from 'react' // Import useMemo
 import { Message } from '@/api/lightrag'
+import { backendBaseUrl } from '@/lib/constants'
 import useIsDarkMode from '@/hooks/useIsDarkMode'
 import { cn } from '@/lib/utils'
 
@@ -45,6 +46,36 @@ export type { MessageWithError } from '@/types/retrieval'
 import { loadMermaid } from './mermaidLoader'
 import { resolvePrismLanguage } from './prismLanguages'
 
+
+interface NewsLinkInfo {
+  title: string
+  url: string
+  source_name: string
+  published_at: string
+}
+
+const NEWS_DOC_ID_RE = /\bnews-[0-9a-f]{24}\b/g
+const newsLinkCache = new Map<string, NewsLinkInfo>()
+
+function applyNewsReferenceLinks(
+  text: string,
+  cache: Map<string, NewsLinkInfo>
+): string {
+  if (!text || !text.includes('news-')) return text
+  return text
+    .split('\n')
+    .map((line) => {
+      if (/\]\(https?:\/\//i.test(line)) return line
+      return line.replace(NEWS_DOC_ID_RE, (docId) => {
+        const info = cache.get(docId)
+        if (!info || !info.url) return docId
+        const safeTitle = (info.title || docId).replace(/[[\]]/g, '')
+        const meta = info.source_name ? ` (${info.source_name})` : ''
+        return `${docId} — [${safeTitle}${meta}](${info.url})`
+      })
+    })
+    .join('\n')
+}
 
 /**
  * Tables scroll INSIDE their own block. The message list scrolls vertically
@@ -124,9 +155,51 @@ export const ChatMessage = ({
   const finalThinkingContent = thinkingContent
   // For user messages, displayContent will be undefined, so we fall back to content.
   // For assistant messages, we prefer displayContent but fallback to content for backward compatibility
-  const finalDisplayContent = message.role === 'user'
+  const rawDisplayContent = message.role === 'user'
     ? message.content
     : (displayContent !== undefined ? displayContent : (message.content || ''))
+  const [resolvedNewsVersion, setResolvedNewsVersion] = useState(0)
+
+  useEffect(() => {
+    if (message.role !== 'assistant' || !rawDisplayContent) return
+    const matches = rawDisplayContent.match(NEWS_DOC_ID_RE)
+    if (!matches || matches.length === 0) return
+    const missing = Array.from(new Set(matches)).filter((id) => !newsLinkCache.has(id))
+    if (missing.length === 0) return
+
+    let cancelled = false
+    const token = typeof localStorage !== 'undefined' ? localStorage.getItem('LIGHTRAG-API-TOKEN') : null
+    const headers: Record<string, string> = {}
+    if (token) headers['Authorization'] = `Bearer ${token}`
+    const prefix = backendBaseUrl || ''
+    fetch(`${prefix}/news/resolve_links?ids=${encodeURIComponent(missing.join(','))}`, { headers })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: Record<string, NewsLinkInfo> | null) => {
+        if (!data || cancelled) return
+        let updated = false
+        for (const [id, info] of Object.entries(data)) {
+          if (info && info.url) {
+            newsLinkCache.set(id, info)
+            updated = true
+          }
+        }
+        if (updated) setResolvedNewsVersion((v) => v + 1)
+      })
+      .catch(() => {})
+
+    return () => {
+      cancelled = true
+    }
+  }, [message.role, rawDisplayContent])
+
+  const finalDisplayContent = useMemo(
+    () =>
+      message.role === 'assistant'
+        ? applyNewsReferenceLinks(rawDisplayContent, newsLinkCache)
+        : rawDisplayContent,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [message.role, rawDisplayContent, resolvedNewsVersion]
+  )
 
   // Load KaTeX rehype plugin dynamically
   // The KaTeX extensions load here rather than statically at startup so katex
@@ -195,6 +268,19 @@ export const ChatMessage = ({
     ul: ({ children }: { children?: ReactNode }) => <ul className="list-disc pl-5 my-2">{children}</ul>,
     ol: ({ children }: { children?: ReactNode }) => <ol className="list-decimal pl-5 my-2">{children}</ol>,
     li: ({ children }: { children?: ReactNode }) => <li className="my-1">{children}</li>,
+    a: ({ href, children, ...restProps }: ComponentProps<'a'>) => {
+      const isExternal = typeof href === 'string' && /^https?:\/\//i.test(href)
+      return (
+        <a
+          href={href}
+          {...(isExternal ? { target: '_blank', rel: 'noopener noreferrer' } : {})}
+          className="text-primary underline underline-offset-2 hover:opacity-80"
+          {...restProps}
+        >
+          {children}
+        </a>
+      )
+    },
     pre: MarkdownPre,
     table: ScrollableTable
   }), [message.mermaidRendered, message.role]);

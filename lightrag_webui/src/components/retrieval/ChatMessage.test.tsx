@@ -87,3 +87,50 @@ test('formulas in LaTeX delimiters render in the answer and in the reasoning', a
   fireEvent.click(container.querySelector<HTMLElement>('.cursor-pointer')!)
   await waitFor(() => expect(formulas('.katex')).toContain('a_1'))
 })
+
+test('resolves news document IDs in References into clickable external links', async () => {
+  const originalFetch = globalThis.fetch
+  const requestedUrls: string[] = []
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    requestedUrls.push(url)
+    return new Response(
+      JSON.stringify({
+        'news-c0b876f718b684f6a549ebbb': {
+          title: 'Global Summit Agreement Reached',
+          url: 'https://example.com/article',
+          source_name: 'Reuters',
+          published_at: '2026-12-16T14:30:00Z'
+        }
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    )
+  }) as typeof fetch
+
+  try {
+    const { container } = await act(async () =>
+      renderWithProviders(
+        <ChatMessage
+          message={{
+            id: 'msg-news-refs',
+            role: 'assistant',
+            content: 'Summary.\n\n### References\n- [1] news-c0b876f718b684f6a549ebbb',
+            displayContent: 'Summary.\n\n### References\n- [1] news-c0b876f718b684f6a549ebbb'
+          }}
+        />
+      )
+    )
+
+    await waitFor(() => {
+      expect(container.querySelectorAll('a[href="https://example.com/article"]')).toHaveLength(1)
+    })
+
+    const link = container.querySelector('a[href="https://example.com/article"]')!
+    expect(link.getAttribute('target')).toBe('_blank')
+    expect(link.getAttribute('rel')).toBe('noopener noreferrer')
+    expect(link.textContent?.includes('Global Summit Agreement Reached')).toBe(true)
+    expect(requestedUrls.some((u) => u.includes('/news/resolve_links?ids=news-c0b876f718b684f6a549ebbb'))).toBe(true)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})

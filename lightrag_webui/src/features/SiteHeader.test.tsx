@@ -5,7 +5,7 @@ import userEvent from '@testing-library/user-event'
 import { renderWithProviders } from '@/test/render'
 import { Tabs } from '@/components/ui/Tabs'
 import { useAuthStore, useBackendState } from '@/stores/state'
-import { SiteInfo, backendBaseUrl } from '@/lib/constants'
+import { backendBaseUrl } from '@/lib/constants'
 import SiteHeader from './SiteHeader'
 
 const DESCRIPTION = 'Production cluster — read only'
@@ -109,15 +109,12 @@ describe('admin header deployment identity', () => {
  * screen reader or a keyboard user.
  */
 describe('header external links', () => {
-  // Both entries render in the same header, so one render checks both. The
-  // repository link is always shown; the API docs link only when available.
-  test('the API docs and repository entries are single named links a keyboard user can reach', async () => {
+  test('the API docs entry is a single named link a keyboard user can reach and version/GitHub chrome are hidden', async () => {
+    useAuthStore.setState({ coreVersion: '1.5.9', apiVersion: '0363' })
     useBackendState.setState({ apiDocsCapability: 'available' })
     const user = userEvent.setup()
     renderHeader()
 
-    // One link per name, an anchor itself, opening safely in a new tab, with
-    // no nested interactive control in either direction.
     const singleExternalLink = (name: string): HTMLElement => {
       const links = screen.getAllByRole('link', { name })
       expect(links).toHaveLength(1)
@@ -132,11 +129,9 @@ describe('header external links', () => {
 
     const docs = singleExternalLink('API Documentation')
     expect(docs.getAttribute('href')?.startsWith(`${backendBaseUrl}/docs?theme=`)).toBe(true)
-    const repo = singleExternalLink('Project Repository')
-    expect(repo.getAttribute('href')).toBe(SiteInfo.github)
+    expect(screen.queryAllByRole('link', { name: 'Project Repository' })).toHaveLength(0)
+    expect(screen.queryAllByText(/^v1\.5\.9/)).toHaveLength(0)
 
-    // The anchor itself is a tab stop: walk the header's focus order until
-    // focus lands on it (bounded, so a regression fails instead of hanging).
     let reached = false
     for (let i = 0; i < 12 && !reached; i++) {
       await user.tab()
