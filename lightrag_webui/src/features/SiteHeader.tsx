@@ -9,7 +9,6 @@ import { cn } from '@/lib/utils'
 import { useTranslation } from 'react-i18next'
 import { navigationService } from '@/services/navigation'
 import { ZapIcon, LogOutIcon, BookOpenIcon } from 'lucide-react'
-import GithubIcon from '@/components/icons/GithubIcon'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/Tooltip'
 import TouchDescriptionPopover from '@/components/ui/TouchDescriptionPopover'
 
@@ -56,7 +55,7 @@ function TabsNavigation() {
 
 export default function SiteHeader() {
   const { t } = useTranslation()
-  const { isGuestMode, coreVersion, apiVersion, username, webuiTitle, webuiDescription } = useAuthStore()
+  const { isGuestMode, username, webuiTitle, webuiDescription } = useAuthStore()
   const theme = useSettingsStore.use.theme()
   // Tri-state on purpose — 'unknown' (no successful /health yet) hides the
   // entry point rather than guessing; see apiDocsCapability in stores/state.ts.
@@ -64,16 +63,6 @@ export default function SiteHeader() {
   // /docs renders Swagger UI itself; the theme query param keeps it visually
   // consistent with the WebUI ('system' falls back to the OS preference).
   const apiDocsUrl = `${backendBaseUrl}/docs?theme=${theme === 'system' ? 'auto' : theme}`
-
-  const versionDisplay = (coreVersion && apiVersion)
-    ? `${coreVersion}/${apiVersion}`
-    : null;
-
-  // Check if frontend needs rebuild (apiVersion ends with warning symbol)
-  const hasWarning = apiVersion?.endsWith('⚠️');
-  const versionTooltip = hasWarning
-    ? t('header.frontendNeedsRebuild')
-    : versionDisplay ? `v${versionDisplay}` : '';
 
   const handleLogout = () => {
     navigationService.navigateToUnauthenticated();
@@ -121,20 +110,6 @@ export default function SiteHeader() {
 
       <nav className="w-[200px] flex items-center justify-end">
         <div className="flex items-center gap-2">
-          {versionDisplay && (
-            <TooltipProvider>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <span className="text-xs text-gray-500 dark:text-gray-400 mr-1 cursor-default">
-                    v{versionDisplay}
-                  </span>
-                </TooltipTrigger>
-                <TooltipContent side="bottom">
-                  {versionTooltip}
-                </TooltipContent>
-              </Tooltip>
-            </TooltipProvider>
-          )}
           {/* asChild makes the ANCHOR the single interactive control — a
               <button> wrapping an <a> is invalid nested interactive content.
               The aria-label names the link itself, not only its tooltip. */}
@@ -150,16 +125,6 @@ export default function SiteHeader() {
               </a>
             </Button>
           )}
-          <Button asChild variant="ghost" size="icon" side="bottom" tooltip={t('header.projectRepository')}>
-            <a
-              href={SiteInfo.github}
-              target="_blank"
-              rel="noopener noreferrer"
-              aria-label={t('header.projectRepository')}
-            >
-              <GithubIcon className="size-4" />
-            </a>
-          </Button>
           <AppSettings />
           {!isGuestMode && (
             <Button
