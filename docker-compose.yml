@@ -1,50 +1,52 @@
 services:
-  postgres:
-    image: postgres:16-alpine
-    container_name: newsgraph-postgres
-    environment:
-      POSTGRES_USER: ${POSTGRES_USER:-newsgraph}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-newsgraph}
-      POSTGRES_DB: ${POSTGRES_DB:-newsgraph}
-    volumes:
-      - newsgraph-pgdata:/var/lib/postgresql/data
-    ports:
-      - "${POSTGRES_PORT:-5432}:5432"
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-newsgraph} -d ${POSTGRES_DB:-newsgraph}"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 10s
-
-  newsgraph:
+  lightrag:
+    image: ghcr.io/hkuds/lightrag:latest
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: newsgraph-app
-    depends_on:
-      postgres:
-        condition: service_healthy
+      tags:
+        - ghcr.io/hkuds/lightrag:latest
     ports:
-      - "${PORT:-8080}:8080"
+      - "${HOST:-0.0.0.0}:${PORT:-9621}:9621"
     volumes:
-      - newsgraph-data:/app/data
-    env_file:
-      - .env
+      - ./data/rag_storage:/app/data/rag_storage
+      - ./data/inputs:/app/data/inputs
+      - ./data/prompts:/app/data/prompts
+      # Optional user-defined UI content bundle (welcome page, login blurb
+      # and user agreement, query empty state, brand logo). Read-only: the
+      # server only ever reads it. See docs/UserDefinedUI.md.
+      - ./data/ui_templates:/app/data/ui_templates:ro
+      # Optional embedding tokenizer files. The image ships hf:BAAI/bge-m3, so
+      # mount a host directory only for another hf:<name> tokenizer. It replaces
+      # the image's directory, so it must hold every tokenizer the configuration
+      # names. See docs/DockerDeployment.md.
+      # - ./tokenizers:/app/data/tokenizers:ro
+      - ./.env:/app/.env
+    deploy:
+      restart_policy:
+        condition: on-failure
+        max_attempts: 10
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
-      - DATABASE_URL=postgresql://${POSTGRES_USER:-newsgraph}:${POSTGRES_PASSWORD:-newsgraph}@postgres:5432/${POSTGRES_DB:-newsgraph}
-      - KUZU_DB_PATH=/app/data/kuzu_store
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/api/health"]
-      interval: 30s
-      timeout: 10s
-      start_period: 15s
-      retries: 3
-
-volumes:
-  newsgraph-pgdata:
-    driver: local
-  newsgraph-data:
-    driver: local
+      WORKING_DIR: "/app/data/rag_storage"
+      INPUT_DIR: "/app/data/inputs"
+      PROMPT_DIR: "/app/data/prompts"
+      # The container must listen on 0.0.0.0 to be reachable via the published port.
+      # SECURITY: set LIGHTRAG_API_KEY (or AUTH_ACCOUNTS with TOKEN_SECRET) in .env
+      # so the exposed server is authenticated — without it every endpoint is public.
+      HOST: "0.0.0.0"
+      PORT: "9621"
+      # Loads user-defined UI content from the read-only bundle mounted above.
+      # Inert until ./data/ui_templates holds a bundle: with no manifest.json
+      # in it the server logs a warning and keeps the built-in LightRAG
+      # branding. Once a manifest.json is there an invalid bundle makes the
+      # server refuse to start. This entry deliberately overrides the same key
+      # in the mounted .env, exactly like WORKING_DIR / INPUT_DIR / PROMPT_DIR:
+      # .env holds host paths so one file can serve both a source run and this
+      # deployment, and compose supplies the container path.
+      # See docs/UserDefinedUI.md.
+      UI_TEMPLATES_DIR: "/app/data/ui_templates"
+      # Container path of the tokenizer root; overrides a host path in .env
+      # like the directories above, so hf:<name> specs resolve in both.
+      TOKENIZER_DIR: "/app/data/tokenizers"
